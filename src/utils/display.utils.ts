@@ -30,6 +30,8 @@ import { CustomError } from "./error.utils.ts";
 import { InteractionUtils } from "./interaction.utils.ts";
 import { map } from "./misc.utils.ts";
 import { commandMention, memberMention, membersMention, mentionablesMention, queueMention, scheduleMention, timeMention } from "./string.utils.ts";
+import { CallNextButton } from "../buttons/buttons/call-next.button.ts";
+import { CallNextUtils } from "./call-next.utils.ts";
 
 
 export interface DisplayMessage {
@@ -347,6 +349,22 @@ export namespace DisplayUtils {
 		const members = [...store.dbMembers().filter(member => member.queueId === queue.id).values()];
 		const rightPadding = `${members.length}`.length;
 		const memberDisplayLines = await createMembersDisplayLine(store, members, rightPadding);
+		const activeCall = CallNextUtils.getActiveCall(
+    		store.guild.id,
+    		queue.id
+		);
+
+		if (activeCall) {
+    		const calledIndex = members.findIndex(
+        		member => member.id === activeCall.memberId
+    		);
+
+    		if (calledIndex !== -1) {
+        		memberDisplayLines[calledIndex] =
+            		memberDisplayLines[calledIndex].trimEnd() +
+            		" — **Called**\n";
+    		}
+		}
 
 		const title = queueMention(queue);
 		const description = buildDescription(store, queue);
@@ -486,28 +504,53 @@ export namespace DisplayUtils {
 		if (schedules.size) {
 			parts.push(schedules.sort().map(schedule => `- ${scheduleMention(schedule)}`).join("\n"));
 		}
+		const activeCall = CallNextUtils.getActiveCall(
+    		store.guild.id,
+    		queue.id
+		);
 
+		if (activeCall) {
+    		parts.push(
+        		"\n**⏳ Awaiting Response**",
+        		`Player: <@${activeCall.userId}>`,
+        		`Deadline: <t:${Math.floor(activeCall.expiresAt / 1000)}:R>`
+    		);
+		}
 		return parts.join("\n");
 	}
 
-	function buildQueueDisplayButtons(queue: DbQueue) {
-		if (queue.buttonsToggle === Scope.None) return;
+	function buildQueueDisplayButtons(store: Store, queue: DbQueue) {
+    if (queue.buttonsToggle === Scope.None) return;
 
-		const buttons = [];
+    const buttons = [];
 
-		// User buttons
-		if ([Scope.NonAdmin, Scope.All].includes(queue.buttonsToggle) && !queue.voiceOnlyToggle) {
-			buttons.push(BUTTONS.get(JoinButton.ID));
-			buttons.push(BUTTONS.get(LeaveButton.ID));
-			buttons.push(BUTTONS.get(MyPositionsButton.ID));
-		}
+    const activeCall = CallNextUtils.getActiveCall(
+        store.guild.id,
+        queue.id
+    );
 
-		// Admin buttons
-		if ([Scope.Admin, Scope.All].includes(queue.buttonsToggle)) {
-			buttons.push(BUTTONS.get(PullButton.ID));
-		}
+    // User buttons
+    if ([Scope.NonAdmin, Scope.All].includes(queue.buttonsToggle) && !queue.voiceOnlyToggle) {
+        buttons.push(BUTTONS.get(JoinButton.ID));
+        buttons.push(BUTTONS.get(LeaveButton.ID));
+        buttons.push(BUTTONS.get(CallNextButton.ID));
+        buttons.push(BUTTONS.get(MyPositionsButton.ID));
+    }
 
-		return buttons.map(buildButton);
+    // Admin buttons
+    if ([Scope.Admin, Scope.All].includes(queue.buttonsToggle)) {
+        buttons.push(BUTTONS.get(PullButton.ID));
+    }
+
+    return buttons.map(button => {
+        const builder = buildButton(button);
+
+        if (button.customId === CallNextButton.ID) {
+            builder.setDisabled(Boolean(activeCall));
+        }
+
+        return builder;
+    });
 	}
 
 	function buildButton(button: Button): ButtonBuilder {
@@ -519,7 +562,7 @@ export namespace DisplayUtils {
 
 	async function buildQueueDisplayMessage(store: Store, queue: DbQueue): Promise<DisplayMessage> {
 		const embeds = await buildQueueDisplayEmbeds(store, queue);
-		const buttons = buildQueueDisplayButtons(queue);
+		const buttons = buildQueueDisplayButtons(store, queue);
 
 		return {
 			embeds,

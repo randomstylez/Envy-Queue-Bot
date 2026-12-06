@@ -1,6 +1,7 @@
 import { type DiscordAPIError, Guild, type GuildBasedChannel, type GuildMember, type Role, type Snowflake } from "discord.js";
 import { and, eq, isNull, or } from "drizzle-orm";
 import { compact, isNil, omitBy } from "lodash-es";
+import { CallNextUtils } from "../utils/call-next.utils.ts";
 
 import { type GuildStat, MemberRemovalReason, type Scope } from "../types/db.types.ts";
 import type { AnyInteraction, ButtonInteraction, SlashInteraction } from "../types/interaction.types.ts";
@@ -479,13 +480,33 @@ export class Store {
 	// ====================================================================
 
 	deleteQueue(by: { id: bigint }) {
-		const cond = this.createCondition(QUEUE_TABLE, by);
-		return db.delete(QUEUE_TABLE).where(cond).returning().get();
+    const cond = this.createCondition(QUEUE_TABLE, by);
+    const deletedQueue = db.delete(QUEUE_TABLE)
+        .where(cond).returning().get();
+
+    if (deletedQueue) {
+        CallNextUtils.cancelCall(
+            this.guild.id,
+            deletedQueue.id
+        );
+    }
+
+    return deletedQueue;
 	}
 
 	deleteManyQueues() {
-		const cond = this.createCondition(QUEUE_TABLE, {});
-		return db.delete(QUEUE_TABLE).where(cond).returning().all();
+    const cond = this.createCondition(QUEUE_TABLE, {});
+    const deletedQueues = db.delete(QUEUE_TABLE)
+        .where(cond).returning().all();
+
+    deletedQueues.forEach(queue => {
+        CallNextUtils.cancelCall(
+            this.guild.id,
+            queue.id
+        );
+    });
+
+    return deletedQueues;
 	}
 
 	deleteVoice(by: { id: bigint }) {
@@ -538,6 +559,11 @@ export class Store {
 
 		if (deletedMember) {
 			this.insertArchivedMember({ ...deletedMember, reason });
+			CallNextUtils.cancelCall(
+        	this.guild.id,
+        	deletedMember.queueId,
+        	deletedMember.id
+    		);
 		}
 
 		return deletedMember;
@@ -558,9 +584,15 @@ export class Store {
 				: this.createCondition(MEMBER_TABLE, by);
 			deletedMembers = db.delete(MEMBER_TABLE).where(cond).returning().all();
 
-			deletedMembers.forEach(deletedMember =>
-				this.insertArchivedMember({ ...deletedMember, reason })
-			);
+			deletedMembers.forEach(deletedMember => {
+    			this.insertArchivedMember({ ...deletedMember, reason });
+
+    			CallNextUtils.cancelCall(
+        			this.guild.id,
+        			deletedMember.queueId,
+        			deletedMember.id
+    			);
+			});
 		});
 		return deletedMembers;
 	}
