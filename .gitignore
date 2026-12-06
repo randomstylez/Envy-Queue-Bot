@@ -1,4 +1,3 @@
-data
 
 # Based on https://raw.githubusercontent.com/github/gitignore/main/Node.gitignore
 
@@ -186,3 +185,9 @@ data/migrations/legacy-export/
 
 # VS Code Workspace Files
 *.code-workspace
+
+# Local database files
+data/main.sqlite
+data/main.sqlite-wal
+data/main.sqlite-shm
+data/main.sqlite-journal

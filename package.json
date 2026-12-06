@@ -1,10 +1,10 @@
-{
+﻿{
   "name": "queue-bot",
   "main": "src/index.ts",
   "module": "src/index.ts",
   "scripts": {
     "setup": "npm ci",
-    "start": "node --loader @swc-node/register/esm --no-warnings --enable-source-maps --env-file .env src/index.ts",
+    "start": "node --loader @swc-node/register/esm --no-warnings --enable-source-maps --env-file-if-exists .env src/index.ts",
     "lint": "eslint src --fix"
   },
   "type": "module",
@@ -34,3 +34,4 @@
     "topgg-autoposter": "^2.0.2"
   }
 }
+

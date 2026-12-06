@@ -10,3 +10,9 @@ docker-compose.yml
 data/backups
 logs
 docs
+.env
+.env.*
+data/main.sqlite
+data/main.sqlite-wal
+data/main.sqlite-shm
+data/main.sqlite-journal
