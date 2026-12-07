@@ -17,7 +17,6 @@ import { compact, isNil, uniq } from "lodash-es";
 import { BUTTONS } from "../buttons/buttons.loader.ts";
 import { JoinButton } from "../buttons/buttons/join.button.ts";
 import { LeaveButton } from "../buttons/buttons/leave.button.ts";
-import { MyPositionsButton } from "../buttons/buttons/my-positions.button.ts";
 import { PullButton } from "../buttons/buttons/pull.button.ts";
 import { incrementGuildStat } from "../db/db-scheduled-tasks.ts";
 import { Queries } from "../db/queries.ts";
@@ -32,7 +31,7 @@ import { map } from "./misc.utils.ts";
 import { commandMention, memberMention, membersMention, mentionablesMention, queueMention, scheduleMention, timeMention } from "./string.utils.ts";
 import { CallNextButton } from "../buttons/buttons/call-next.button.ts";
 import { CallNextUtils } from "./call-next.utils.ts";
-
+import { CancelCallButton } from "../buttons/buttons/cancel-call.button.ts";
 
 export interface DisplayMessage {
 	embeds: EmbedBuilder[];
@@ -349,21 +348,28 @@ export namespace DisplayUtils {
 		const members = [...store.dbMembers().filter(member => member.queueId === queue.id).values()];
 		const rightPadding = `${members.length}`.length;
 		const memberDisplayLines = await createMembersDisplayLine(store, members, rightPadding);
+		members.forEach((member, index) => {
+			const joinedAt = Math.floor(Number(member.joinTime) / 1000);
+
+			memberDisplayLines[index] =
+				memberDisplayLines[index].trimEnd() +
+				` — <t:${joinedAt}:R>\n`;
+		});
 		const activeCall = CallNextUtils.getActiveCall(
-    		store.guild.id,
-    		queue.id
+			store.guild.id,
+			queue.id
 		);
 
 		if (activeCall) {
-    		const calledIndex = members.findIndex(
-        		member => member.id === activeCall.memberId
-    		);
+			const calledIndex = members.findIndex(
+				member => member.id === activeCall.memberId
+			);
 
-    		if (calledIndex !== -1) {
-        		memberDisplayLines[calledIndex] =
-            		memberDisplayLines[calledIndex].trimEnd() +
-            		" — **Called**\n";
-    		}
+			if (calledIndex !== -1) {
+				memberDisplayLines[calledIndex] =
+					memberDisplayLines[calledIndex].trimEnd() +
+					" — **Called**\n";
+			}
 		}
 
 		const title = queueMention(queue);
@@ -505,52 +511,56 @@ export namespace DisplayUtils {
 			parts.push(schedules.sort().map(schedule => `- ${scheduleMention(schedule)}`).join("\n"));
 		}
 		const activeCall = CallNextUtils.getActiveCall(
-    		store.guild.id,
-    		queue.id
+			store.guild.id,
+			queue.id
 		);
 
 		if (activeCall) {
-    		parts.push(
-        		"\n**⏳ Awaiting Response**",
-        		`Player: <@${activeCall.userId}>`,
-        		`Deadline: <t:${Math.floor(activeCall.expiresAt / 1000)}:R>`
-    		);
+			parts.push(
+				"\n**⏳ Awaiting Response**",
+				`Player: <@${activeCall.userId}>`,
+				`Called by: <@${activeCall.calledBy}>`,
+			`Deadline: <t:${Math.floor(activeCall.expiresAt / 1000)}:R>`
+			);
 		}
 		return parts.join("\n");
 	}
 
 	function buildQueueDisplayButtons(store: Store, queue: DbQueue) {
-    if (queue.buttonsToggle === Scope.None) return;
+	if (queue.buttonsToggle === Scope.None) return;
 
-    const buttons = [];
+	const buttons = [];
 
-    const activeCall = CallNextUtils.getActiveCall(
-        store.guild.id,
-        queue.id
-    );
+	const activeCall = CallNextUtils.getActiveCall(
+		store.guild.id,
+		queue.id
+	);
 
-    // User buttons
-    if ([Scope.NonAdmin, Scope.All].includes(queue.buttonsToggle) && !queue.voiceOnlyToggle) {
-        buttons.push(BUTTONS.get(JoinButton.ID));
-        buttons.push(BUTTONS.get(LeaveButton.ID));
-        buttons.push(BUTTONS.get(CallNextButton.ID));
-        buttons.push(BUTTONS.get(MyPositionsButton.ID));
-    }
+	// User buttons
+	if ([Scope.NonAdmin, Scope.All].includes(queue.buttonsToggle) && !queue.voiceOnlyToggle) {
+		buttons.push(BUTTONS.get(JoinButton.ID));
+		buttons.push(BUTTONS.get(LeaveButton.ID));
+		buttons.push(BUTTONS.get(CallNextButton.ID));
+	}
 
-    // Admin buttons
-    if ([Scope.Admin, Scope.All].includes(queue.buttonsToggle)) {
-        buttons.push(BUTTONS.get(PullButton.ID));
-    }
+	// Admin buttons
+	if ([Scope.Admin, Scope.All].includes(queue.buttonsToggle)) {
+		buttons.push(BUTTONS.get(PullButton.ID));
 
-    return buttons.map(button => {
-        const builder = buildButton(button);
+		if (activeCall) {
+			buttons.push(BUTTONS.get(CancelCallButton.ID));
+		}
+	}
 
-        if (button.customId === CallNextButton.ID) {
-            builder.setDisabled(Boolean(activeCall));
-        }
+	return buttons.map(button => {
+		const builder = buildButton(button);
 
-        return builder;
-    });
+		if (button.customId === CallNextButton.ID) {
+			builder.setDisabled(Boolean(activeCall));
+		}
+
+		return builder;
+	});
 	}
 
 	function buildButton(button: Button): ButtonBuilder {

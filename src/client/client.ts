@@ -86,6 +86,9 @@ export namespace Client {
 			// Force fetch of all guilds
 			await CLIENT.guilds.fetch();
 
+			// Recover existing queue displays after startup
+			await ClientUtils.recoverQueueDisplays();
+
 			ClientUtils.checkForOfflineVoiceChanges();
 
 			ClientUtils.checkForPatchNotes();

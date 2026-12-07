@@ -154,4 +154,40 @@ export namespace ClientUtils {
 			await new Promise(resolve => setTimeout(resolve, 500));
 		}
 	}
+
+	export async function recoverQueueDisplays() {
+	console.time("Recovered queue displays");
+
+	for (const guild of CLIENT.guilds.cache.values()) {
+		try {
+			const store = new Store(guild);
+			const queueIds = store.dbQueues().map(queue => queue.id);
+
+			if (!queueIds.length) continue;
+
+			DisplayUtils.requestDisplaysUpdate({
+				store,
+				queueIds,
+				opts: {
+					updateTypeOverride: DisplayUpdateType.Edit,
+				},
+			});
+
+			console.log(
+				`Requested recovery of ${queueIds.length} queue displays in ${guild.name}`
+			);
+
+			// Rate limit
+			await new Promise(resolve => setTimeout(resolve, 500));
+		}
+		catch (error) {
+			console.error(
+				`Failed to recover queue displays in ${guild.name}:`,
+				error
+			);
+		}
+	}
+
+	console.timeEnd("Recovered queue displays");
+	}
 }

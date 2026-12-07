@@ -22,6 +22,7 @@ export class CallNextButton extends EveryoneButton {
         const response = await CallNextUtils.callNext(
             store,
             queue,
+            inter.member.id,
             async (content, userId) => {
                 return channel.send({
                     content,
