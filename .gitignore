@@ -191,3 +191,4 @@ data/main.sqlite
 data/main.sqlite-wal
 data/main.sqlite-shm
 data/main.sqlite-journal
+data-backup-*/
