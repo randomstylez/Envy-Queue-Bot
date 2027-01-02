@@ -5,6 +5,7 @@ import { type DiscordAPIError, type Guild, type GuildMember, type Snowflake } fr
 import { CLIENT } from "../client/client.ts";
 import { Store } from "../db/store.ts";
 import { AdminUtils } from "../utils/admin.utils.ts";
+import { GuildBlacklistUtils } from "../utils/guild-blacklist.utils.ts";
 
 const SESSION_MS = 7 * 24 * 60 * 60_000;
 const LOGIN_MS = 10 * 60_000;
@@ -16,6 +17,13 @@ export interface Session {
 	expires: number;
 }
 
+/** The pages for members. Each one has its own role in the settings, and admins can open all of them. */
+export const MEMBER_PAGES = ["/times", "/blacklist"] as const;
+export type MemberPage = typeof MEMBER_PAGES[number];
+
+/** Where a login goes back to: the admin site, or a page for members. */
+export type LoginPage = "/" | MemberPage;
+
 /**
  * "Log in with Discord". Discord only tells us who someone is. Whether they're an admin is up to the bot's own admin list,
  * and is checked again with Discord before every change, so losing the role takes effect right away.
@@ -23,16 +31,16 @@ export interface Session {
 export namespace Auth {
 	// Restarting the bot logs everyone out
 	const sessions = new Map<string, Session>();
-	const logins = new Map<string, number>();
+	const logins = new Map<string, { expires: number, page: LoginPage }>();
 	const checked = new Map<string, { member: GuildMember, time: number }>();
 
 	const redirectUri = (baseUrl: string) => `${baseUrl}/auth/callback`;
 
-	export function startLogin(baseUrl: string) {
+	export function startLogin(baseUrl: string, page: LoginPage) {
 		const now = Date.now();
-		logins.forEach((expires, state) => { if (expires < now) logins.delete(state); });
+		logins.forEach(({ expires }, state) => { if (expires < now) logins.delete(state); });
 		const state = randomBytes(24).toString("base64url");
-		logins.set(state, now + LOGIN_MS);
+		logins.set(state, { expires: now + LOGIN_MS, page });
 		const url = new URL("https://discord.com/oauth2/authorize");
 		url.search = new URLSearchParams({
 			client_id: process.env.CLIENT_ID,
@@ -44,21 +52,32 @@ export namespace Auth {
 		return { state, url: url.toString() };
 	}
 
-	/** Returns a session token, or null if this person isn't an admin. */
-	export async function finishLogin(baseUrl: string, code: string, state: string, cookieState: string): Promise<string | null> {
-		const expires = logins.get(state);
+	/** Which page a login was started from. */
+	export function getLoginPage(state: string): LoginPage {
+		return logins.get(state)?.page ?? "/";
+	}
+
+	/** Returns a session token and the page to open, or no token if this person doesn't have access. */
+	export async function finishLogin(baseUrl: string, code: string, state: string, cookieState: string): Promise<{ token?: string, page: LoginPage }> {
+		const login = logins.get(state);
 		logins.delete(state);
-		if (!code || !state || state !== cookieState || !(expires > Date.now())) throw new Error("This login has expired");
+		if (!code || !state || state !== cookieState || !(login?.expires > Date.now())) throw new Error("This login has expired");
 
 		const userId = await fetchUserId(baseUrl, code);
-		const guilds = await getAdminGuilds(userId);
-		if (!guilds.length) return null;
+		let { page } = login;
+		let [guild] = await getAdminGuilds(userId);
+		if (!guild) {
+			// From the admin site, they're sent to a page they can open
+			const found = await findMemberPage(userId, page === "/" ? [...MEMBER_PAGES] : [page]);
+			if (!found) return { page };
+			({ guild, page } = found);
+		}
 
 		const now = Date.now();
 		sessions.forEach((session, token) => { if (session.expires < now) sessions.delete(token); });
 		const token = randomBytes(32).toString("base64url");
-		sessions.set(token, { userId, guildId: guilds[0].id, expires: now + SESSION_MS });
-		return token;
+		sessions.set(token, { userId, guildId: guild.id, expires: now + SESSION_MS });
+		return { token, page };
 	}
 
 	async function fetchUserId(baseUrl: string, code: string): Promise<Snowflake> {
@@ -87,8 +106,33 @@ export namespace Auth {
 		return guilds;
 	}
 
+	async function findMemberPage(userId: Snowflake, pages: MemberPage[]) {
+		for (const guild of CLIENT.guilds.cache.values()) {
+			const [page] = (await getMemberPages(guild, userId, true)).filter(page => pages.includes(page));
+			if (page) return { guild, page };
+		}
+	}
+
 	/** Returns the member if they're an admin right now. `fresh` asks Discord instead of using an answer from the last 30 seconds. */
 	export async function getAdmin(guild: Guild, userId: Snowflake, fresh: boolean): Promise<GuildMember | undefined> {
+		const member = await getMember(guild, userId, fresh);
+		return member && AdminUtils.isAdmin(new Store(guild), member) ? member : undefined;
+	}
+
+	/** The pages for members that this person can open right now. */
+	export async function getMemberPages(guild: Guild, userId: Snowflake, fresh: boolean): Promise<MemberPage[]> {
+		const member = await getMember(guild, userId, fresh);
+		if (!member) return [];
+		const store = new Store(guild);
+		const { timesRoleId } = store.dbGuild();
+		const canOpen: Record<MemberPage, boolean> = {
+			"/times": AdminUtils.isAdmin(store, member) || Boolean(timesRoleId && member.roles.cache.has(timesRoleId)),
+			"/blacklist": GuildBlacklistUtils.canSeePage(store, member),
+		};
+		return MEMBER_PAGES.filter(page => canOpen[page]);
+	}
+
+	async function getMember(guild: Guild, userId: Snowflake, fresh: boolean): Promise<GuildMember | undefined> {
 		const key = `${guild.id}:${userId}`;
 		const known = checked.get(key);
 		let member = known?.member;
@@ -104,7 +148,7 @@ export namespace Auth {
 			}
 			checked.set(key, { member, time: Date.now() });
 		}
-		return AdminUtils.isAdmin(new Store(guild), member) ? member : undefined;
+		return member;
 	}
 
 	export function getSession(token: string): Session | undefined {

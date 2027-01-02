@@ -28,6 +28,33 @@ export enum LogType {
 	Settings = "settings",
 	// people the bot removed for not answering
 	Missed = "missed",
+	Blacklist = "blacklist",
+}
+
+export enum ReportStatus {
+	Waiting = "waiting",
+	Approved = "approved",
+	Declined = "declined",
+}
+
+/** Why a player is on the blacklist. The names are in GuildBlacklistUtils.CATEGORIES. */
+export enum BlacklistCategory {
+	KillStealer = "kser",
+	Scammer = "scammer",
+	Toxic = "toxic",
+	ChannelTakeover = "takeover",
+	DeathThreats = "death-threats",
+	SoldSpot = "sold-spot",
+	QueueSkipping = "queue-skipping",
+	Macro = "macro",
+	HuntedGuildies = "hunted-guildies",
+}
+
+export enum AccountStatus {
+	// has the same name, and nobody has checked yet
+	Possible = "possible",
+	Same = "same",
+	Different = "different",
 }
 
 export enum AwayActivity {

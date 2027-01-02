@@ -44,6 +44,18 @@ const { CallNextUtils } = await import("../src/utils/call-next.utils.ts");
 const { HoldUtils } = await import("../src/utils/hold.utils.ts");
 
 const json = (value: any) => JSON.parse(JSON.stringify(value));
+/** Like json, and refuses what Discord would refuse. */
+const check = (value: any) => {
+	const message = json(value);
+	if (message.content?.length > 2000) throw new Error("Invalid Form Body: content");
+	for (const { title, description, fields = [], footer } of message.embeds ?? []) {
+		const bad = fields.find((field: any) => !field.name?.trim() || !field.value?.trim() || field.name.length > 256 || field.value.length > 1024);
+		if (bad) throw new Error(`Invalid Form Body: field ${JSON.stringify(bad)}`);
+		const length = [title, description, footer?.text, ...fields.flatMap((field: any) => [field.name, field.value])].join("").length;
+		if (fields.length > 25 || title?.length > 256 || description?.length > 4096 || length > 6000) throw new Error("Invalid Form Body: embed");
+	}
+	return message;
+};
 const settle = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms));
 let nextId = 5000;
 const state = { dmsBlocked: false, privateFails: false, admins: new Set(["1"]), cannotSeeChecks: new Set<string>(), roles: new Set<string>(), cannotPing: false, gone: new Set<string>() };
@@ -51,13 +63,13 @@ const privates: any[] = [];
 
 function makeChannel(id: string) {
 	const msgs = new Map<string, any>();
-	const wrap = (m: any) => ({ ...m, channelId: id, channel, edit: async (p: any) => { Object.assign(msgs.get(m.id), json(p)); }, delete: async () => { msgs.delete(m.id); } });
+	const wrap = (m: any) => ({ ...m, channelId: id, channel, edit: async (p: any) => { Object.assign(msgs.get(m.id), check(p)); }, delete: async () => { msgs.delete(m.id); } });
 	const channel: any = {
 		id, msgs, guild: null, type: 0, name: `channel-${id}`, permissionsFor: () => ({ has: () => !state.cannotPing }), isSendable: () => true,
-		send: async (p: any) => { const m = { id: String(++nextId), ...(typeof p === "string" ? { content: p } : json(p)) }; msgs.set(m.id, m); return wrap(m); },
+		send: async (p: any) => { const m = { id: String(++nextId), ...(typeof p === "string" ? { content: p } : check(p)) }; msgs.set(m.id, m); return wrap(m); },
 		messages: {
 			fetch: async (mid: string) => { if (!msgs.has(mid)) throw new Error("404"); return wrap(msgs.get(mid)); },
-			edit: async (mid: string, p: any) => { Object.assign(msgs.get(mid), json(p)); },
+			edit: async (mid: string, p: any) => { Object.assign(msgs.get(mid), check(p)); },
 			delete: async (mid: string) => { if (!msgs.delete(mid)) throw new Error("404"); },
 		},
 	};
@@ -107,7 +119,7 @@ function interaction(u: string, kind: string, extra: any) {
 		type: 3, user: member(u).user, member: member(u), guild, guildId: G, channel: main, channelId: "51", out: [], replied: false, deferred: false, ...extra,
 	};
 	for (const k of ["isChatInputCommand", "isAutocomplete", "isButton", "isModalSubmit", "isUserSelectMenu"]) i[k] = () => k === kind;
-	const push = (p: any) => { const m = typeof p === "string" ? { content: p } : json(p); i.out.push(m); return { ...m, id: String(++nextId), channel: main, fetch: async () => ({ ...m, channel: main }) }; };
+	const push = (p: any) => { const m = typeof p === "string" ? { content: p } : check(p); i.out.push(m); return { ...m, id: String(++nextId), channel: main, fetch: async () => ({ ...m, channel: main }) }; };
 	i.reply = async (p: any) => { i.replied = true; return push(p); };
 	i.editReply = async (p: any) => { i.replied = true; return push(p); };
 	i.followUp = async (p: any) => {
@@ -151,9 +163,9 @@ const getPage = async (session: string, path: string): Promise<any> => (await fe
 const getLog = async (session: string, filters = ""): Promise<any[]> => (await getPage(session, `log?${filters}`)).entries;
 
 test.beforeEach(async () => {
-	for (const table of [schema.ACTIVE_CALL_TABLE, schema.ACCEPTED_CALL_TABLE, schema.READY_CHECK_TABLE, schema.HOLD_TABLE, schema.HOLD_REQUEST_TABLE, schema.MEMBER_TABLE, schema.ARCHIVED_MEMBER_TABLE, schema.DISPLAY_TABLE, schema.MISSED_TABLE, schema.SCHEDULE_TABLE, schema.PRIORITIZED_TABLE, schema.AWAY_TABLE, schema.CALL_DM_OFF_TABLE, schema.WEBSITE_LOG_TABLE, schema.QUEUE_EVENT_TABLE, schema.PERSON_LOG_TABLE, schema.BLACKLISTED_TABLE, schema.WHITELISTED_TABLE, schema.ADMIN_TABLE]) db.delete(table).run();
+	for (const table of [schema.ACTIVE_CALL_TABLE, schema.ACCEPTED_CALL_TABLE, schema.READY_CHECK_TABLE, schema.HOLD_TABLE, schema.HOLD_REQUEST_TABLE, schema.MEMBER_TABLE, schema.ARCHIVED_MEMBER_TABLE, schema.DISPLAY_TABLE, schema.MISSED_TABLE, schema.SCHEDULE_TABLE, schema.PRIORITIZED_TABLE, schema.AWAY_TABLE, schema.CALL_DM_OFF_TABLE, schema.WEBSITE_LOG_TABLE, schema.QUEUE_EVENT_TABLE, schema.PERSON_LOG_TABLE, schema.BLACKLISTED_TABLE, schema.WHITELISTED_TABLE, schema.ADMIN_TABLE, schema.BLACKLIST_ACCOUNT_TABLE, schema.BLACKLIST_ENTRY_TABLE, schema.BLACKLIST_REPORT_TABLE]) db.delete(table).run();
 	db.update(schema.QUEUE_TABLE).set({ readyCheckMinutes: null, readyCheckAttempts: 1n, longQueueSize: null, longQueueWaitMinutes: null, longQueueNote: null, holdRoleId: null }).run();
-	db.update(schema.GUILD_TABLE).set({ maxHolds: 0n, holdIntervalMinutes: 1440n, holdMinutes: 30n, readyCheckChannelId: null, awayChannelId: null, awayMessageId: null, logChannelId: null, logScope: null }).run();
+	db.update(schema.GUILD_TABLE).set({ maxHolds: 0n, holdIntervalMinutes: 1440n, holdMinutes: 30n, readyCheckChannelId: null, awayChannelId: null, awayMessageId: null, logChannelId: null, logScope: null, blacklistRoleId: null, blacklistReviewChannelId: null, blacklistFormChannelId: null, blacklistFormMessageId: null, blacklistViewRoleId: null }).run();
 	main.msgs.clear(); checks.msgs.clear(); log.msgs.clear(); state.cannotSeeChecks.clear(); dms.clear(); privates.length = 0; state.dmsBlocked = false; state.privateFails = false; state.roles.clear(); state.cannotPing = false; state.gone.clear();
 	await redraw();
 	await DisplayUtils.insertDisplays(new Store(guild), new Store(guild).dbQueues(), "51");
@@ -639,8 +651,8 @@ globalThis.fetch = (async (url: any, options: any) => {
 	return realFetch(url, options);
 }) as any;
 
-async function logIn(u: string) {
-	const start = await fetch(`${SITE}/login`, { redirect: "manual" });
+async function logIn(u: string, page = "") {
+	const start = await fetch(`${SITE}/login${page && `?page=${page}`}`, { redirect: "manual" });
 	const cookie = start.headers.get("set-cookie").split(";")[0];
 	const loginState = new URL(start.headers.get("location")).searchParams.get("state");
 	const done = await fetch(`${SITE}/auth/callback?code=${u}&state=${loginState}`, { redirect: "manual", headers: { cookie } });
@@ -969,6 +981,9 @@ test("website: statistics count joins and how calls end", async () => {
 	assert.deepEqual([stats.queues[1].joined, stats.hours.reduce((sum: number, [, count]: any) => sum + count, 0)], [0, 3]);
 	assert.ok(Math.abs(stats.hours[0][0] * 3_600_000 - stats.since) < 3_600_000);
 
+	// The wait counts for the hour they joined, not the hour they left
+	assert.deepEqual(stats.waits, [[stats.hours[0][0], 60, 1]]);
+
 	// Putting someone back isn't a new person joining, and a cancelled call isn't an answer
 	await siteAct(session, { type: "putBack", acceptedId: (await getState(session)).queues[0].onTheWay[0].id });
 	const { next } = (await getState(session)).queues[0];
@@ -978,6 +993,63 @@ test("website: statistics count joins and how calls end", async () => {
 	assert.deepEqual([(await get(7)).queues[0].joined, (await get(30)).queues[0].joined, (await get(5)).days], [0, 3, 7]);
 	mock.timers.tick(83 * 24 * 60 * 60_000); await join("13");
 	assert.equal(db.select().from(schema.QUEUE_EVENT_TABLE).all().length, 1, "older than 90 days is deleted");
+});
+
+test("website: members with the chosen role see the queue times page, and nothing else", async () => {
+	const { session: admin } = await logIn("1");
+	const status = async (session: string, path: string) => (await fetch(`${SITE}${path}`, { headers: { cookie: session ?? "" } })).status;
+	const setRole = (timesRoleId: string) => siteAct(admin, { type: "saveBot", values: { timesRoleId } });
+	await join("10"); await join("11");
+	await minutes(60);
+	await call("20"); await press("10", find(main, "call-accept").customId, find(main, "call-accept"));
+
+	// Off until an admin picks a role
+	member("12").roles.cache.set(VIP, {});
+	assert.deepEqual(await logIn("12", "times"), { session: undefined, location: "/times?problem=access" });
+	assert.equal((await setRole(VIP)).status, 200);
+	assert.equal((await setRole("999")).status, 400, "not a role here");
+	assert.deepEqual(await logIn("13", "times"), { session: undefined, location: "/times?problem=access" });
+
+	// Members always land on the one page they can open
+	const { session, location } = await logIn("12");
+	assert.equal(location, "/times");
+	assert.equal((await logIn("1", "times")).location, "/times");
+	assert.equal((await logIn("1")).location, "/");
+	assert.equal(await status(session, "/times"), 200);
+
+	const times = await getPage(session, "members/times?days=7");
+	assert.deepEqual(Object.keys(times).sort(), ["days", "hours", "isAdmin", "pages", "queue", "queues", "server", "since", "waits"]);
+	assert.ok(!/Name1\d/.test(JSON.stringify(times)), "no names");
+	assert.equal(times.isAdmin, false);
+	assert.equal((await getPage(admin, "members/times")).isAdmin, true);
+	const total = (rows: any[]) => rows.reduce((sum, row) => sum + row.at(-1), 0);
+	assert.deepEqual([total(times.hours), total(times.waits)], [2, 1]);
+
+	// One queue at a time, on both pages
+	const [first, second] = times.queues.map((queue: any) => queue.id);
+	for (const [who, page] of [[session, "members/times"], [admin, "statistics"]]) {
+		const one = await getPage(who, `${page}?days=7&queue=${first}`), other = await getPage(who, `${page}?days=7&queue=${second}`), unknown = await getPage(who, `${page}?days=7&queue=999`);
+		assert.deepEqual([one, other, unknown].map(result => [result.queue, total(result.hours), total(result.waits)]), [[first, 2, 1], [second, 0, 0], [null, 2, 1]]);
+	}
+
+	// Everything else still says no, without ending their login
+	for (const path of ["state", "away", "access", "statistics", "log", "person?id=10", "people?search=Name"]) assert.equal(await status(session, `/api/${path}`), 401, path);
+	assert.equal((await siteAct(session, { type: "addQueue", name: "Nope" })).status, 401);
+	assert.equal((await fetch(`${SITE}/api/server`, { method: "POST", headers: { cookie: session, origin: SITE }, body: JSON.stringify({ id: guild.id }) })).status, 403);
+	assert.equal(new Store(guild).dbQueues().size, 2);
+	assert.equal(await status(session, "/api/members/times"), 200);
+	assert.equal(await status(null, "/api/members/times"), 401);
+
+	// Losing the role, or the admin choosing None, ends it
+	member("12").roles.cache.clear();
+	await minutes(1);
+	assert.equal(await status(session, "/api/members/times"), 401);
+	member("12").roles.cache.set(VIP, {});
+	assert.equal(await status(session, "/api/members/times"), 401, "logged out for good");
+	const again = await logIn("12");
+	await setRole("");
+	assert.equal(await status(again.session, "/api/members/times"), 401);
+	member("12").roles.cache.clear();
 });
 
 test("website: what a person did in the last 24 hours", async () => {
@@ -1195,4 +1267,342 @@ test("website: priority at certain times", async () => {
 	for (const { id } of (await page()).times) await siteAct(session, { type: "removeTimes", id });
 	for (const { id } of (await page()).schedules) await siteAct(session, { type: "removeSchedule", id });
 	member("12").roles.cache.clear(); member("13").roles.cache.clear(); guild.roles.cache.delete(OTHER);
+});
+
+// ====================================================================
+//                           Guild blacklist
+// ====================================================================
+
+const playerForm = (u: string, ign: string, { target = "report", reason = "Took the loot and left", guild: guildName = "", categories = ["toxic"], user = null as string, files = [] as any[] } = {}) => handle(interaction(u, "isModalSubmit", {
+	customId: `blacklist-form:${target}`, fields: {
+		getTextInputValue: (k: string) => ({ ign, reason, guild: guildName } as any)[k], getStringSelectValues: () => categories,
+		getSelectedUsers: () => user && { first: () => member(user).user },
+		getUploadedFiles: () => new Map(files.map((file, index) => [index, file])),
+	},
+}));
+const approve = (u: string, customId: string, categories = ["scammer", "kser"]) => handle(interaction(u, "isModalSubmit", { customId: customId.replace("approve", "approve-form"), fields: { getStringSelectValues: () => categories } }));
+const REVIEWER = "40"; // has the role, but isn't a bot admin
+const QUEUE_ADMIN = "41"; // is a bot admin, but doesn't have the role
+const allText = (i: any) => JSON.stringify(i.out);
+const entries = () => db.select().from(schema.BLACKLIST_ENTRY_TABLE).all();
+async function setUpBlacklist() {
+	member(REVIEWER).roles.cache.set(VIP, {});
+	const done = await slash("1", "guild-blacklist", "setup", { role: { id: VIP }, review_channel: log, form_channel: checks });
+	assert.match(done.text(), /can approve or decline/);
+	db.insert(schema.ADMIN_TABLE).values({ guildId: G, subjectId: QUEUE_ADMIN, isRole: false }).run();
+}
+
+test("blacklist: nobody can report until it's set up, and only a server administrator can do that", async () => {
+	assert.match((await slash("10", "report", null)).text(), /aren't set up yet/);
+	assert.match((await playerForm("10", "Scammer")).text(), /aren't set up yet/);
+	db.insert(schema.ADMIN_TABLE).values({ guildId: G, subjectId: QUEUE_ADMIN, isRole: false }).run();
+	for (const u of ["10", QUEUE_ADMIN]) assert.match(allText(await slash(u, "guild-blacklist", "setup", { role: { id: VIP }, review_channel: log })), /Administrator permission/);
+	db.delete(schema.ADMIN_TABLE).run();
+	await setUpBlacklist();
+	const panel = find(checks, "blacklist-report"); assert.ok(panel);
+	assert.ok((await press("10", "blacklist-report", panel)).modal); assert.ok((await slash("10", "report", null)).modal);
+	await slash("1", "guild-blacklist", "setup", { role: { id: VIP }, review_channel: log });
+	assert.equal(find(checks, "blacklist-report"), undefined, "the old button is gone");
+});
+
+test("blacklist: a report is approved by the role, not by a bot admin", async () => {
+	await setUpBlacklist(); dms.clear();
+	assert.match((await playerForm("10", "Bad name!")).text(), /one name from the game.*Nothing was saved/);
+	assert.equal((await press("10", "blacklist-retry")).modal.components[0].component.value, "Bad name!");
+	assert.match((await playerForm("10", "Scammer", { files: [{ url: "https://x/a.exe", name: "a.exe", contentType: "application/exe" }] })).text(), /have to be pictures/);
+	assert.match((await playerForm("10", "Scammer", { reason: "See [hi](https://evil.example/a_b.c) now", guild: "Foes", files: [{ url: "https://x/a.png", name: "a.png", contentType: "image/png" }] })).text(), /was sent/);
+	assert.match((await playerForm("10", "sCAMMER", { reason: "See [hi](https://evil.example/a_b.c) now" })).text(), /already sent this report/);
+	assert.deepEqual([...log.msgs.values()][0].allowedMentions, { roles: [VIP] });
+	await playerForm("11", "scammer");
+	const posted = [...log.msgs.values()]; assert.equal(posted.length, 2);
+	assert.match(posted[0].content, new RegExp(`<@&${VIP}> New report`)); assert.equal(posted[0].files.length, 1);
+	assert.equal(posted[0].embeds[0].description, "See \\[hi\\]\\(https://evil.example/a_b.c\\) now", "a link can't hide where it goes, and still works"); assert.match(JSON.stringify(posted[0].embeds), /Foes/); assert.equal(main.msgs.size, 2, "nothing in the queue channel");
+
+	const approveId = posted[0].components[0].components[0].custom_id, decline = posted[0].components[0].components[1].custom_id;
+	for (const u of ["10", QUEUE_ADMIN]) for (const id of [approveId, decline]) assert.match(allText(await press(u, id, posted[0])), /Only people who review/);
+	assert.match(allText(await approve(QUEUE_ADMIN, approveId)), /Only people who review/);
+	const picker = (await press(REVIEWER, approveId, posted[0])).modal.components[0].component;
+	assert.deepEqual([picker.options.length, picker.min_values, picker.max_values], [9, 1, 9]);
+	for (const categories of [[], ["made-up"]]) assert.match(allText(await approve(REVIEWER, approveId, categories)), /at least one category/);
+	assert.equal(entries().length, 0, "nobody is added without a category");
+
+	assert.match((await approve(REVIEWER, approveId)).text(), /on the blacklist now/);
+	assert.deepEqual([entries()[0].categories, entries()[0].guildName], [["kser", "scammer"], "Foes"]); assert.match(JSON.stringify([...log.msgs.values()][0].embeds), /KSer, Scammer \(All Types\)/);
+	assert.deepEqual(entries().map(entry => [entry.ign, entry.reporterName, entry.addedBy]), [["Scammer", "Name10", REVIEWER]]);
+	assert.match([...dm("10").msgs.values()].at(-1).content, /on the blacklist now/); assert.equal(dm("11").msgs.size, 0, "the other report still needs an answer");
+	const [first, second] = [...log.msgs.values()];
+	assert.equal(first.components.length, 0); assert.match(JSON.stringify(first.embeds), /Approved by/);
+	assert.equal(second.components.length, 1); assert.match(JSON.stringify(second.embeds), /Already on the blacklist.*KSer, Scammer/);
+	assert.match(allText(await press(REVIEWER, approveId, posted[0])), /already been approved/); assert.match(allText(await approve(REVIEWER, approveId)), /already been approved/);
+});
+
+test("blacklist: declining, with the reason sent to whoever reported it", async () => {
+	await setUpBlacklist();
+	await playerForm("10", "Innocent");
+	const report = find(log, "blacklist-decline"), id = report.customId.split(":")[1];
+	assert.ok((await press(REVIEWER, report.customId, report)).modal);
+	const form = (u: string) => handle(interaction(u, "isModalSubmit", { customId: `blacklist-decline-form:${id}`, fields: { getTextInputValue: () => "No proof" } }));
+	assert.match(allText(await form(QUEUE_ADMIN)), /Only people who review/);
+	assert.match((await form(REVIEWER)).text(), /Declined/);
+	assert.match([...dm("10").msgs.values()].at(-1).content, /wasn't added.*\n.*No proof/);
+	assert.equal(entries().length, 0); assert.equal(find(log, "blacklist-decline"), undefined);
+	for (const ign of ["One", "Two", "Three", "Four", "Five"]) assert.match((await playerForm("10", ign)).text(), /was sent/);
+	assert.match((await playerForm("10", "Six6")).text(), /5 reports waiting/);
+});
+
+test("blacklist: every approved report about a player is kept", async () => {
+	await setUpBlacklist();
+	const waitingReport = () => find(log, "blacklist-approve");
+	await playerForm("10", "Scammer", { reason: "Killstealing", guild: "Foes" }); await approve(REVIEWER, waitingReport().customId, ["kser"]);
+	// Something else they did, which doesn't ping anyone
+	assert.match((await playerForm("11", "scammer", { reason: "Sold a fake spot", guild: "Newguild", user: "13" })).text(), /was sent/);
+	const again = waitingReport();
+	assert.match(again.content, /^New report.*already on the blacklist/); assert.deepEqual(again.allowedMentions.roles, []);
+	assert.match(JSON.stringify(again.embeds), /Other reports about them \(1\).*KSer.*Killstealing/);
+	assert.match((await press(REVIEWER, again.customId, again)).modal.title, /Another report about scammer/);
+	assert.match((await approve(REVIEWER, again.customId, ["sold-spot"])).text(), /history/);
+	assert.match([...dm("11").msgs.values()].at(-1).content, /added to their history/);
+	const [entry] = entries(); assert.equal(entries().length, 1);
+	assert.deepEqual([entry.reason, entry.guildName, entry.categories], ["Killstealing", "Foes", ["kser", "sold-spot"]]);
+	assert.match(allText(await slash(REVIEWER, "guild-blacklist", "find", { name: "Scammer" })), /Also reported for \(1\).*Sold Spot.*Sold a fake spot/);
+	await join("13"); assert.deepEqual(waiting(1), [], "the account on the second report is blocked too");
+
+	// A declined one is mentioned with the reason, and isn't in the history
+	await playerForm("12", "Scammer", { reason: "Looked at me" });
+	await handle(interaction(REVIEWER, "isModalSubmit", { customId: `blacklist-decline-form:${waitingReport().customId.split(":")[1]}`, fields: { getTextInputValue: () => "Not a reason" } }));
+	await playerForm("12", "Scammer", { reason: "Hunted me" });
+	assert.match(JSON.stringify(waitingReport().embeds), /reports about them \(3\).*Declined.*Looked at me.*Not a reason/);
+
+	// The history is kept for good, and declined reports for 90 days
+	mock.timers.tick(100 * 24 * 60 * 60_000); await approve(REVIEWER, waitingReport().customId, ["hunted-guildies"]);
+	const { session } = await logIn("1"); const player = async () => (await getPage(session, "blacklist")).entries[0];
+	assert.deepEqual((await player()).history.map((report: any) => [report.reason, report.reporter, report.guild, report.categories]), [["Sold a fake spot", "Name11", "Newguild", ["sold-spot"]], ["Hunted me", "Name12", null, ["hunted-guildies"]]]);
+	assert.equal(db.select().from(schema.BLACKLIST_REPORT_TABLE).all().length, 3);
+	db.insert(schema.ADMIN_TABLE).values({ guildId: G, subjectId: "42", isRole: false }).run();
+	const { session: queueAdmin } = await logIn("42"); const removal = { type: "removePlayerReport", id: (await player()).history[0].id };
+	assert.match((await siteAct(queueAdmin, removal)).error, /Only people who review/);
+	await siteAct(session, removal); assert.equal((await player()).history.length, 1);
+
+	// Taken off the blacklist, then reported again: the old reports are still shown
+	await siteAct(session, { type: "removePlayer", id: (await player()).id }); assert.equal(entries().length, 0);
+	await playerForm("12", "Scammer", { reason: "Back at it" });
+	assert.match(waitingReport().content, new RegExp(`<@&${VIP}> New report`)); assert.match(JSON.stringify(waitingReport().embeds), /reports about them \(3\)/); assert.doesNotMatch(JSON.stringify(waitingReport().embeds), /Already on/);
+
+	// Lots of long reports still fit in a Discord message
+	for (let n = 0; n < 12; n++) db.insert(schema.BLACKLIST_REPORT_TABLE).values({ guildId: G, ign: "Scammer", ignKey: "scammer", reason: "-_*".repeat(400), reporterName: "x", time: BigInt(n), status: "declined" as any, note: "_".repeat(300), channelId: "700000000000000001", messageId: "700000000000000001" }).run();
+	await playerForm("13", "Scammer", { reason: "*".repeat(1500), guild: "Foes" });
+	for (const field of waitingReport().embeds[0].fields) assert.ok(field.value.length <= 1024);
+	assert.match(JSON.stringify(waitingReport().embeds), /and \d+ more/);
+});
+
+test("blacklist: a player who was added by hand can be reported, and a report that couldn't be posted isn't lost", async () => {
+	await setUpBlacklist(); await playerForm(REVIEWER, "Thief", { target: "add" });
+	assert.match((await playerForm("10", "Thief", { reason: "Stole again" })).text(), /was sent/);
+	assert.match(find(log, "blacklist-approve").content, /already on the blacklist/); assert.doesNotMatch(JSON.stringify(find(log, "blacklist-approve").embeds), /Other reports/);
+
+	const { send } = log; log.msgs.clear(); log.send = async () => { throw new Error("Missing Access"); };
+	try { assert.match((await playerForm("11", "Robber")).text(), /was saved, but I couldn't post it/); } finally { log.send = send; }
+	const { GuildBlacklistUtils } = await import("../src/utils/guild-blacklist.utils.ts");
+	await GuildBlacklistUtils.postMissingReports(new Store(guild)); await GuildBlacklistUtils.postMissingReports(new Store(guild));
+	assert.equal(log.msgs.size, 1, "posted once"); assert.match((await approve(REVIEWER, find(log, "blacklist-approve").customId)).text(), /Robber.*on the blacklist now/);
+});
+
+test("blacklist: different ways of writing the same name in Discord", async () => {
+	const cases: [displayName: string, username: string, isSame: boolean][] = [
+		["Sam", "thief_", true], ["Sam", "x.thief.99", true], ["Sam", "thief123", true], ["Th\u00ecef", "sam", true], ["THIEF (Ann)", "sam", true],
+		["Thief123", "sam", false], ["Thieves", "sam", false], ["Sam", "thiefking", false],
+	];
+	await setUpBlacklist(); await playerForm(REVIEWER, "Thief", { target: "add" });
+	for (const [index, [displayName, username, isSame]] of cases.entries()) {
+		const u = String(300 + index); member(u).displayName = displayName; member(u).user.username = username; await join(u);
+		assert.equal(waiting(1).includes(u), !isSame, `${displayName} / ${username}`);
+	}
+	assert.equal([...log.msgs.values()].filter(m => /same name/.test(m.content)).length, 5);
+});
+
+test("blacklist: a waiting report doesn't keep anyone out, and a missed question is asked again", async () => {
+	await setUpBlacklist(); member("310").displayName = "Crook"; member("311").displayName = "Crook";
+	await playerForm("10", "Crook"); await join("310"); await onBoard("310", "leave"); await join("310");
+	assert.deepEqual(waiting(1), ["310"]);
+	const notes = [...log.msgs.values()].filter(m => /hasn't been approved yet/.test(m.content)); assert.equal(notes.length, 1); assert.deepEqual(notes[0].allowedMentions.roles, []);
+	const { send } = log; log.send = async () => { throw new Error("Missing Access"); };
+	try { await approve(REVIEWER, find(log, "blacklist-approve").customId); await join("311"); } finally { log.send = send; }
+	assert.equal(find(log, "blacklist-same"), undefined); await join("311");
+	assert.ok(find(log, "blacklist-same")); assert.deepEqual(waiting(1), ["310"]);
+});
+
+test("blacklist: a known Discord account is taken out of every queue and can't use them", async () => {
+	await setUpBlacklist();
+	await join("10"); await join("10", 2); await join("11");
+	await playerForm("12", "Scammer", { user: "10" });
+	await approve(REVIEWER, find(log, "blacklist-approve").customId);
+	assert.deepEqual([waiting(1), waiting(2)], [["11"], []]);
+	const said = allText(await onBoard("10", "join")); assert.match(said, /can't use the queues right now/); assert.ok(!/blacklist/i.test(said));
+	for (const id of ["call-next", "hold", "hold-request"]) assert.match(allText(await onBoard("10", id)), /can't use the queues/);
+	assert.match(allText(await slash("1", "members", "add", { queues: "all", user_1: member("10").user })), /Name10 is on the guild blacklist/);
+	assert.deepEqual([waiting(1), waiting(2)], [["11"], []], "an admin can't add them either");
+	assert.equal(find(log, "blacklist-same"), undefined, "nothing to ask");
+
+	// The reviewer can take them off again in Discord
+	const found = await slash(REVIEWER, "guild-blacklist", "find", { name: "SCAMMER" });
+	const [edit, remove] = found.out[0].components[0].components.map((b: any) => b.custom_id);
+	assert.equal((await press(REVIEWER, edit)).modal.components[0].component.value, "Scammer");
+	await playerForm(REVIEWER, "Scammer", { target: edit.split(":")[1], guild: "Newguild", categories: ["macro", "toxic"] });
+	assert.deepEqual([entries()[0].categories, entries()[0].guildName], [["toxic", "macro"], "Newguild"]);
+	assert.match(allText(await slash(QUEUE_ADMIN, "guild-blacklist", "list")), /Newguild.*Toxic, Macro \/ Botter/);
+	assert.match(allText(await press(QUEUE_ADMIN, remove)), /Only people who review/);
+	const sure = (await press(REVIEWER, remove)).out[0].components[0].components[0].custom_id;
+	await press(REVIEWER, sure); assert.equal(entries().length, 0);
+	await join("10"); assert.deepEqual(waiting(1), ["11", "10"]);
+});
+
+test("blacklist: someone with the same name is kept out until a reviewer answers", async () => {
+	await setUpBlacklist();
+	await playerForm(REVIEWER, "Scammer", { target: "add" }); assert.equal(entries().length, 1);
+	const names: Record<string, string> = { 10: "Ann | SCAMMER (EST)", 11: "Scammer", 12: "Scammers", 13: "NotScammer" };
+	for (const [u, name] of Object.entries(names)) member(u).displayName = name;
+	try {
+		for (const u of Object.keys(names)) await join(u);
+		assert.deepEqual(waiting(1), ["12", "13"], "only whole names count");
+		const asked = () => [...log.msgs.values()].filter(m => /same name/.test(m.content));
+		assert.equal(asked().length, 2);
+		member("10").displayName = "Somebody Else";
+		await join("10"); assert.deepEqual(waiting(1), ["12", "13"], "changing their name doesn't help"); assert.equal(asked().length, 2, "only asked once");
+
+		const answer = (u: string, index: number, button: number) => press(u, asked()[index].components[0].components[button].custom_id, asked()[index]);
+		assert.match(allText(await answer(QUEUE_ADMIN, 0, 1)), /Only people who review/);
+		await answer(REVIEWER, 0, 0); await answer(REVIEWER, 0, 0).catch(() => null);
+	}
+	finally {
+		for (const u of Object.keys(names)) member(u).displayName = `Name${u}`;
+	}
+	await join("10"); assert.deepEqual(waiting(1), ["12", "13"], "10 is blocked for good");
+});
+
+test("blacklist: the wrong person is let in, and people already waiting keep their spot until it's answered", async () => {
+	await setUpBlacklist();
+	member("10").displayName = "Scammer"; member("11").displayName = "Scammer";
+	try {
+		await join("10"); await join("11"); await join("12");
+		await playerForm(REVIEWER, "Scammer", { target: "add" });
+		assert.deepEqual(waiting(1), ["10", "11", "12"]);
+		const asked = [...log.msgs.values()].filter(m => /They keep their spot/.test(m.content)); assert.equal(asked.length, 2);
+		await press(REVIEWER, asked[0].components[0].components[1].custom_id, asked[0]);
+		assert.match((await press(REVIEWER, asked[1].components[0].components[0].custom_id, asked[1])).text(), /even if they change their name/);
+		assert.deepEqual(waiting(1), ["10", "12"]);
+		await onBoard("10", "leave"); await join("10"); assert.deepEqual(waiting(1), ["12", "10"], "not asked again");
+
+		// A changed name on the blacklist is a new question
+		const id = String(entries()[0].id);
+		await playerForm(REVIEWER, "Name12", { target: id });
+		assert.ok(find(log, "blacklist-same")); await playerForm(REVIEWER, "Somebody", { target: id });
+		assert.equal(find(log, "blacklist-same"), undefined, "the old question is closed");
+		await onBoard("12", "leave"); await join("12"); assert.ok(waiting(1).includes("12"));
+	}
+	finally {
+		member("10").displayName = "Name10"; member("11").displayName = "Name11";
+	}
+});
+
+test("blacklist: admins can look, members can't", async () => {
+	await setUpBlacklist();
+	for (let n = 10; n < 30; n++) await playerForm(REVIEWER, `Player${n}`, { target: "add" });
+	assert.match(allText(await playerForm(QUEUE_ADMIN, "Nope", { target: "add" })), /Only people who review/);
+	for (const sub of ["list", "find", "add"]) assert.match(allText(await slash("10", "guild-blacklist", sub, { name: "Player10" })), /Only/, sub);
+	assert.doesNotMatch(allText(await press("10", "blacklist-page:1")), /Player2/);
+	const list = (await slash(QUEUE_ADMIN, "guild-blacklist", "list")).out[0]; assert.equal(list.ephemeral, true); assert.match(list.embeds[0].title, /20/);
+	assert.match(allText(await press(QUEUE_ADMIN, "blacklist-page:1")), /Player29/);
+	assert.equal((await slash(QUEUE_ADMIN, "guild-blacklist", "find", { name: "Player10" })).out[0].components.length, 0);
+	assert.match((await slash(QUEUE_ADMIN, "guild-blacklist", "find", { name: "player1" })).text(), /look like it/);
+});
+
+test("blacklist: saying who else saw it", async () => {
+	await setUpBlacklist();
+	const form = await playerForm("10", "Scammer", { user: "13" }), select = form.out.at(-1).components[0].components[0];
+	assert.match(select.custom_id, /^blacklist-witnesses:/);
+	const choose = (u: string, ids: string[]) => handle(interaction(u, "isUserSelectMenu", { customId: select.custom_id, values: ids, users: new Map(ids.map(id => [id, { ...member(id).user, bot: id === "15" }])) }));
+	assert.match(allText(await choose("10", ["10", "11", "12", "13", "15"])), /<@11>, <@12> saw it too/);
+	assert.match(JSON.stringify(find(log, "blacklist-approve").embeds), /Seen by.*<@11> <@12>/); assert.deepEqual([dm("11").msgs.size, dm("12").msgs.size], [0, 0]);
+	assert.match(allText(await choose("11", ["14"])), /can't be changed/, "someone else's report");
+	await choose("10", ["12"]); await approve(REVIEWER, find(log, "blacklist-approve").customId);
+	assert.match(JSON.stringify([...log.msgs.values()][0].embeds), /Seen by.*"<@12>"/); assert.match(allText(await choose("10", [])), /already been looked at/);
+	assert.deepEqual((await getPage((await logIn("1")).session, "blacklist")).entries[0].witnesses, ["Name12"]);
+	assert.equal((await slash("11", "report", null)).modal.components.length, 5);
+});
+
+test("website: the blacklist page for members", async () => {
+	await setUpBlacklist(); db.update(schema.GUILD_TABLE).set({ timesRoleId: null }).run();
+	const { session: admin } = await logIn("1"); const status = async (session: string, path: string) => (await fetch(`${SITE}/api/${path}`, { headers: { cookie: session } })).status;
+	const setRoles = async (times: string, blacklist: string) => { await siteAct(admin, { type: "saveBot", values: { timesRoleId: times } }); await siteAct(admin, { type: "saveBlacklistSettings", values: { blacklistViewRoleId: blacklist } }); };
+	await playerForm("10", "Scammer", { reason: "First", guild: "Foes", user: "13" }); await approve(REVIEWER, find(log, "blacklist-approve").customId, ["kser"]);
+	await playerForm("11", "Scammer", { reason: "Second" }); await approve(REVIEWER, find(log, "blacklist-approve").customId, ["toxic"]);
+	await playerForm("11", "Waiting1", { reason: "Not checked yet" });
+
+	member("12").roles.cache.set("70", {});
+	try {
+		assert.deepEqual(await logIn("12", "blacklist"), { session: undefined, location: "/blacklist?problem=access" });
+		await setRoles("", "70");
+		const { session, location } = await logIn("12"); assert.equal(location, "/blacklist");
+		const page = await getPage(session, "members/blacklist");
+		assert.deepEqual([page.pages, page.isAdmin], [["/blacklist"], false]);
+		assert.deepEqual(page.entries.map((entry: any) => [entry.ign, entry.guild, entry.categories, entry.reason, entry.history.map((report: any) => report.reason)]), [["Scammer", "Foes", ["kser", "toxic"], "First", ["Second"]]]);
+		// No names, accounts, links to the private channel, or reports nobody has checked
+		assert.doesNotMatch(JSON.stringify(page), /Name\d|user_|discord\.com|Waiting1|reporter|"by"|accounts|witnesses/);
+		for (const path of ["state", "blacklist", "log", "access"]) assert.equal(await status(session, path), 401, path);
+		assert.equal((await siteAct(session, { type: "addPlayer", ign: "Abc", reason: "x", categories: ["toxic"] })).status, 401);
+
+		// Each page has its own role
+		assert.equal(await status(session, "members/times"), 401); assert.equal(await status(session, "members/blacklist"), 200, "still logged in");
+		assert.deepEqual(await logIn("12", "times"), { session: undefined, location: "/times?problem=access" });
+		await setRoles("70", ""); assert.equal(await status(session, "members/blacklist"), 401); assert.equal(await status(session, "members/times"), 200);
+		await setRoles("", ""); assert.equal(await status(session, "members/times"), 401);
+		assert.equal((await logIn(REVIEWER, "blacklist")).location, "/blacklist", "reviewers don't need the role");
+	}
+	finally { member("12").roles.cache.clear(); await setRoles("", ""); }
+});
+
+test("website: the blacklist", async () => {
+	const { session: owner } = await logIn("1");
+	const save = (values: any, who = owner) => siteAct(who, { type: "saveBlacklistSettings", values });
+	assert.match((await save({ blacklistRoleId: VIP })).error, /both the role and the channel/);
+	assert.match((await save({ blacklistRoleId: VIP, blacklistReviewChannelId: "53", blacklistFormChannelId: "52" })).message, /Saved/);
+	assert.ok(find(checks, "blacklist-report"));
+	db.insert(schema.ADMIN_TABLE).values({ guildId: G, subjectId: QUEUE_ADMIN, isRole: false }).run();
+	const { session: queueAdmin } = await logIn(QUEUE_ADMIN);
+	const get = (who = owner) => getPage(who, "blacklist");
+	await playerForm("10", "Scammer", { guild: "Foes" }); await playerForm("10", "Innocent");
+
+	// A bot admin sees it, and can't do anything
+	const seen = await get(queueAdmin); assert.deepEqual([seen.canReview, seen.canSetUp, seen.reports.length, seen.fields], [false, false, 2, []]);
+	const [scammer, innocent] = seen.reports;
+	for (const body of [{ type: "approveReport", id: scammer.id }, { type: "declineReport", id: scammer.id }, { type: "addPlayer", ign: "Abc", reason: "x" }, { type: "savePlayer", id: "1", ign: "Abc", reason: "x" }, { type: "removePlayer", id: "1" }, { type: "removePlayerAccount", id: "1" }, { type: "answerMatch", id: "1", isSame: false }]) {
+		assert.match((await siteAct(queueAdmin, body)).error, /Only people who review/, body.type);
+	}
+	assert.match((await save({ blacklistRoleId: "70" }, queueAdmin)).error, /Administrator/); assert.match((await siteAct(queueAdmin, { type: "postReportForm" })).error, /Administrator/);
+	assert.equal(entries().length, 0);
+
+	assert.match((await siteAct(owner, { type: "approveReport", id: scammer.id })).error, /at least one category/); assert.match((await siteAct(owner, { type: "addPlayer", ign: "Abc", reason: "x", categories: ["nope"] })).error, /at least one category/);
+	assert.match((await siteAct(owner, { type: "approveReport", id: scammer.id, categories: ["death-threats"] })).message, /on the blacklist now/);
+	assert.match((await siteAct(owner, { type: "approveReport", id: scammer.id })).error, /already been approved/);
+	await siteAct(owner, { type: "declineReport", id: innocent.id, note: "No proof" });
+	assert.match((await siteAct(owner, { type: "addPlayer", ign: "scammer", reason: "x", categories: ["toxic"] })).error, /already on the blacklist/);
+	assert.match((await siteAct(owner, { type: "addPlayer", ign: "two names", reason: "x" })).error, /one name/); assert.match((await siteAct(owner, { type: "addPlayer", ign: "Abc", reason: " " })).error, /what happened/);
+	await join("11"); assert.match((await siteAct(owner, { type: "addPlayer", ign: "Thief", reason: "Took a drop", categories: ["scammer"], userId: "11" })).message, /Thief/); assert.deepEqual(waiting(1), []);
+	const page = await get();
+	assert.deepEqual(page.entries.map((entry: any) => [entry.ign, entry.reporter, entry.accounts.length]), [["Scammer", "Name10", 0], ["Thief", null, 1]]);
+	assert.deepEqual([page.entries[0].guild, page.entries[0].categories], ["Foes", ["death-threats"]]); assert.match(page.entries[0].link, /discord\.com\/channels/); assert.deepEqual(page.declined.map((report: any) => [report.ign, report.note]), [["Innocent", "No proof"]]);
+
+	const thief = page.entries[1];
+	const remaining = async () => (await get()).declined.map((report: any) => report.ign);
+	for (const ign of ["Aaa", "Bbb"]) { await playerForm("10", ign); await siteAct(owner, { type: "declineReport", id: (await get()).reports[0].id }); }
+	assert.match((await siteAct(queueAdmin, { type: "deleteDeclined" })).error, /Only people who review/);
+	assert.match((await siteAct(owner, { type: "deleteDeclined", id: scammer.id })).error, /nothing to delete/, "approved reports are safe");
+	await siteAct(owner, { type: "deleteDeclined", id: (await get()).declined.find((report: any) => report.ign === "Aaa").id }); assert.deepEqual((await remaining()).sort(), ["Bbb", "Innocent"]);
+	await siteAct(owner, { type: "deleteDeclined" }); assert.deepEqual(await remaining(), []); assert.equal(entries().length, 2);
+	await siteAct(owner, { type: "savePlayer", id: thief.id, ign: "Thief2", reason: "Took two drops", guild: "Foes", categories: ["scammer", "sold-spot"] }); assert.equal((await get()).entries[1].accounts.length, 1, "editing keeps the account");
+	await siteAct(owner, { type: "removePlayerAccount", id: thief.accounts[0].id }); await join("11"); assert.deepEqual(waiting(1), ["11"]);
+	await siteAct(owner, { type: "removePlayer", id: thief.id }); assert.equal(entries().length, 1);
+	const logged = (await getLog(owner, "type=blacklist")).map(entry => entry.what).join("\n");
+	for (const text of [/approved the report about Scammer/, /declined the report about Innocent/, /added Thief/, /changed Thief to Thief2/, /took Thief2 off/]) assert.match(logged, text);
+	assert.match((await save({ blacklistRoleId: "", blacklistReviewChannelId: "", blacklistFormChannelId: "" })).message, /Saved/); assert.equal(find(checks, "blacklist-report"), undefined);
 });

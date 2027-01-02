@@ -56,6 +56,20 @@ A form for people who'll be away for a while. It's separate from the queues, and
 
 After updating, run `npx drizzle-kit migrate` before starting the bot. The Docker image does this by itself.
 
+## Blacklist
+
+Players who can't use any queue, by their name in the game. Members report them, and a role decides.
+
+- `/guild-blacklist setup` picks the role that reviews reports, the private channel where reports are sent, and a channel for the **Report a player** button. Only people with the **Administrator** permission can use it. `/report` opens the same form.
+- The form asks for the player's name, their guild, what happened, their Discord account and screenshots. Only the name and what happened are required.
+- Each report is posted with **Approve** and **Decline**. Approving asks for one or more categories from a fixed list, which is in `GuildBlacklistUtils.CATEGORIES`. Only the chosen role and Discord administrators can press them, so being a bot admin isn't enough. The person who reported it gets a DM with the decision.
+- A player can be reported again after they're on the blacklist. The reviewers aren't pinged for those. Each approved report is kept in the player's history with its own details, categories and screenshots. Reports that are waiting list the other ones about the same player, with what was decided. Declined reports are deleted after 90 days, or sooner with **Delete** on the website.
+- After sending a report, people can add who else saw it. It's a separate step because Discord forms only have room for 5 fields.
+- **Blacklist**, at `/blacklist` on the website, is a page for members. It has names, guilds, categories and what happened, but never who reported, saw or approved it. Choose which role can see it in the blacklist settings. Until then, only admins and reviewers can open it.
+- `/guild-blacklist list`, `find` and `add` show and change the blacklist. Bot admins can see it, but only reviewers can change it. It's also on the website.
+- If a player's Discord account is added, that account can't use the queues. Otherwise, the bot looks for their name in people's nicknames, display names and usernames. Anyone with the same name can't join until a reviewer says if it's them. Someone who uses a completely different name isn't noticed.
+- `/blacklist` is something else: it blocks Discord accounts or roles from single queues.
+
 ## Admin website
 
 An optional website for admins to see and control every queue in one place: calls, moving, removing and restoring people, settings, access lists, schedules, statistics, and a change log. It runs inside the bot, and is off unless both of these are in `.env`:
@@ -77,7 +91,8 @@ DISCORD_CLIENT_SECRET=your client secret
 - **Absences** shows who's away on a calendar, and has the setting for the form's channel. People still change their own absences in Discord with `/away list`.
 - **Change log** can be filtered by kind of change, admin, period, person and queue. It goes back 90 days.
 - **Access** can give a role or person priority all the time, or only between certain times. The second one is saved as two schedules, so it also shows up in `/schedule get`. It also has schedules, and the same lists as `/prioritize`, `/blacklist`, `/whitelist`, `/admins` and `/schedule`.
-- **Statistics** counts joins, calls and waiting times for each queue. It starts counting when this version is installed, doesn't store who it was, and keeps 90 days. It also has the lists from `/afk statistics`.
+- **Statistics** counts joins, calls and waiting times for each queue, and for each hour of the week. It starts counting when this version is installed, doesn't store who it was, and keeps 90 days. It also has the lists from `/afk statistics`.
+- **Queue times**, at `/times`, is a separate page for members. It only has the busiest times and average waits, without any names. Choose which role can see it in Bot settings. Nobody but admins can open it until you do.
 
 ## Commands for admins
 

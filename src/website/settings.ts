@@ -153,6 +153,12 @@ export const BOT_SETTINGS: FieldGroup[] = [
 			{ key: "logScope", type: "select", label: "What to log", options: [[Scope.All, "Everything"], [Scope.Admin, "Admin actions only"], [Scope.NonAdmin, "Member actions only"]] },
 		],
 	},
+	{
+		name: "Queue times page",
+		fields: [
+			{ key: "timesRoleId", type: "select", label: "Role that can see it", hint: "The page at /times only shows the busiest times and average waits. Admins can always see it", options: roles },
+		],
+	},
 ];
 
 /** Settings for people's absences, which have nothing to do with queues. */
@@ -161,6 +167,19 @@ export const AWAY_SETTINGS: FieldGroup[] = [
 		name: "Absences",
 		fields: [
 			{ key: "awayChannelId", type: "select", label: "Channel for the form", hint: "People press a button there to say when they'll be away", options: textChannels("Not posted") },
+		],
+	},
+];
+
+/** The guild's blacklist of players. Only server administrators can change these. */
+export const BLACKLIST_SETTINGS: FieldGroup[] = [
+	{
+		name: "Blacklist",
+		fields: [
+			{ key: "blacklistRoleId", type: "select", label: "Role that approves reports", hint: "Being a bot admin isn't enough. People with Discord's Administrator permission can always do it", options: roles },
+			{ key: "blacklistReviewChannelId", type: "select", label: "Channel where reports are sent", hint: "Use a private one. The role is pinged there", options: textChannels("None, reports are off") },
+			{ key: "blacklistFormChannelId", type: "select", label: "Channel for the report button", hint: "Everyone can also use /report", options: textChannels("Not posted") },
+			{ key: "blacklistViewRoleId", type: "select", label: "Role that can see the page for members", hint: "It's at /blacklist, and never shows who reported someone", options: roles },
 		],
 	},
 ];
