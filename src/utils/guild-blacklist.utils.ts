@@ -19,17 +19,21 @@ import { truncate } from "lodash-es";
 
 import { db } from "../db/db.ts";
 import {
+	APPLICATION_TABLE,
 	BLACKLIST_ACCOUNT_TABLE,
 	BLACKLIST_ENTRY_TABLE,
+	BLACKLIST_REMOVED_TABLE,
 	BLACKLIST_REPORT_TABLE,
+	type DbApplication,
 	type DbBlacklistAccount,
 	type DbBlacklistEntry,
+	type DbBlacklistRemoved,
 	type DbBlacklistReport,
 	GUILD_TABLE,
 } from "../db/schema.ts";
 import type { Store } from "../db/store.ts";
 import { BlacklistModal } from "../modals/blacklist.modal.ts";
-import { AccountStatus, BlacklistCategory, LogType, MemberRemovalReason, ReportStatus } from "../types/db.types.ts";
+import { AccountStatus, ApplicationStatus, BlacklistCategory, LogType, MemberRemovalReason, ReportStatus } from "../types/db.types.ts";
 import type { ButtonInteraction, ModalInteraction, SlashInteraction } from "../types/interaction.types.ts";
 import { AdminUtils } from "./admin.utils.ts";
 import { CustomError, OnGuildBlacklistError } from "./error.utils.ts";
@@ -37,6 +41,7 @@ import { HoldUtils } from "./hold.utils.ts";
 import { MemberUtils } from "./member.utils.ts";
 import { PersonLogUtils } from "./person-log.utils.ts";
 import { escapeMarkdown } from "./string.utils.ts";
+import { WebsiteLinkUtils } from "./website-link.utils.ts";
 import { WebsiteLogUtils } from "./website-log.utils.ts";
 
 const MAX_WAITING_REPORTS = 5; // per person
@@ -63,6 +68,8 @@ export namespace GuildBlacklistUtils {
 	export const DECLINE_ID = "blacklist-decline";
 	export const SAME_ID = "blacklist-same";
 	export const DIFFERENT_ID = "blacklist-different";
+	export const UNDO_ID = "blacklist-undo";
+	export const FORGET_ID = "blacklist-forget";
 	export const EDIT_ID = "blacklist-edit";
 	export const REMOVE_ID = "blacklist-remove";
 	export const REMOVE_SURE_ID = "blacklist-remove-sure";
@@ -137,15 +144,36 @@ export namespace GuildBlacklistUtils {
 
 	const toKey = (name: string) => name.normalize("NFKC").toLowerCase();
 
-	/** Everything in someone's Discord names that could be their name in the game. "Ada | Ann (EST)" could be Ada, Ann or EST. */
-	function getNameKeys(member: GuildMember) {
-		const { username, globalName } = member.user;
+	/** Everything in someone's names that could be their name in the game. "Ada | Ann (EST)" could be Ada, Ann or EST. */
+	function toNameKeys(username: string, otherNames: string[]) {
 		const toWords = (name: string) => toKey(name).split(/[^\p{L}\p{N}]+/u);
-		const words = [member.displayName, globalName, username].filter(Boolean).flatMap(toWords);
+		const words = [...otherNames, username].filter(Boolean).flatMap(toWords);
 		const withoutAccents = words.map(word => word.normalize("NFD").replace(/\p{M}/gu, ""));
 		// Usernames are unique, so people often have to add numbers to the name they want
-		const withoutNumbers = toWords(username).map(word => word.replace(/\d+$/, ""));
+		const withoutNumbers = toWords(username ?? "").map(word => word.replace(/\d+$/, ""));
 		return new Set([...words, ...withoutAccents, ...withoutNumbers].filter(Boolean));
+	}
+
+	/** Their names in Discord, and the ones they gave when they applied to join. */
+	function getNameKeys(guildId: Snowflake, member: GuildMember) {
+		const { username, globalName } = member.user;
+		return toNameKeys(username, [member.displayName, globalName, ...getApplications(guildId, member.id).map(({ answer }) => answer)]);
+	}
+
+	function getApplications(guildId: Snowflake, userId?: Snowflake) {
+		return db.select().from(APPLICATION_TABLE)
+			.where(and(eq(APPLICATION_TABLE.guildId, guildId), userId ? eq(APPLICATION_TABLE.userId, userId) : undefined)).orderBy(desc(APPLICATION_TABLE.time)).all();
+	}
+
+	/** The newest application with a name in it. */
+	export function getApplication(guildId: Snowflake, userId: Snowflake) {
+		const applications = getApplications(guildId, userId);
+		return applications.find(({ answer }) => answer) ?? applications[0];
+	}
+
+	/** People who gave this name when they applied to join. */
+	export function getApplicants(guildId: Snowflake, ignKey: string) {
+		return [...new Set(getApplications(guildId).filter(({ answer }) => answer && toNameKeys(null, [answer]).has(ignKey)).map(({ userId }) => userId))];
 	}
 
 	/** Cleans up what was typed. Throws an error that explains what's wrong with it. */
@@ -230,7 +258,7 @@ export namespace GuildBlacklistUtils {
 		const guildId = store.guild.id;
 		const matches = findNewMatches(guildId, member);
 		await repostMatches(store, guildId, member.id);
-		for (const entry of matches) await reportMatch(store, entry, member, false);
+		for (const entry of matches) await reportMatch(store, entry, member.id, "queue");
 		if (matches.length || isAccountBlocked(guildId, member.id)) {
 			const actorId = store.actorId ?? store.inter?.user.id;
 			PersonLogUtils.add(guildId, member.id, "Was stopped from using the queues because of the blacklist");
@@ -242,28 +270,101 @@ export namespace GuildBlacklistUtils {
 	/** Players with the same name as this person, leaving out the ones a reviewer has already looked at. */
 	function findNewMatches(guildId: Snowflake, member: GuildMember) {
 		const entries = db.select().from(BLACKLIST_ENTRY_TABLE)
-			.where(and(eq(BLACKLIST_ENTRY_TABLE.guildId, guildId), inArray(BLACKLIST_ENTRY_TABLE.ignKey, [...getNameKeys(member)]))).all();
+			.where(and(eq(BLACKLIST_ENTRY_TABLE.guildId, guildId), inArray(BLACKLIST_ENTRY_TABLE.ignKey, [...getNameKeys(guildId, member)]))).all();
 		if (!entries.length) return [];
 		const known = db.select().from(BLACKLIST_ACCOUNT_TABLE)
 			.where(and(eq(BLACKLIST_ACCOUNT_TABLE.guildId, guildId), eq(BLACKLIST_ACCOUNT_TABLE.userId, member.id))).all();
 		return entries.filter(entry => !known.some(account => account.entryId === entry.id));
 	}
 
-	async function reportMatch(store: Store, entry: DbBlacklistEntry, member: GuildMember, isWaiting: boolean) {
-		const account = db.insert(BLACKLIST_ACCOUNT_TABLE)
-			.values({ guildId: store.guild.id, entryId: entry.id, userId: member.id, status: AccountStatus.Possible, time: BigInt(Date.now()) })
-			.onConflictDoNothing().returning().get();
-		if (!account) return;
-		await postMatch(store, entry, account, isWaiting);
+	const MATCH_TEXTS = {
+		waiting: "Someone in a queue has the same name as a player on the blacklist. They keep their spot until you answer.",
+		queue: "Someone with the same name as a player on the blacklist tried to use the queues. They can't until you answer.",
+		applied: "Someone who applied to join the server could be a player on the blacklist. Their application is still waiting, and I haven't changed it.",
+		joined: "Someone in the server could be a player on the blacklist, going by the name they gave when they applied to join. They can't join a queue until you answer.",
+	};
+
+	const isApplying = (guildId: Snowflake, userId: Snowflake) => getApplications(guildId, userId)[0]?.status === ApplicationStatus.Submitted;
+
+	/** Compares applications to the blacklist. People who aren't in the server any more are left out until they use a queue. */
+	export async function askAboutApplicants(store: Store, applications: DbApplication[], { ping = true, isNew = false, onlyEntry }: { ping?: boolean, isNew?: boolean, onlyEntry?: DbBlacklistEntry } = {}) {
+		const entries = onlyEntry ? [onlyEntry] : getEntries(store.guild.id);
+		const accounts = getAccounts(store.guild.id);
+		for (const { userId, username, answer, status } of applications) {
+			const isWaiting = status === ApplicationStatus.Submitted;
+			const own = accounts.filter(account => account.userId === userId);
+			const keys = toNameKeys(username, [answer]);
+			const found = entries.filter(entry => keys.has(entry.ignKey) && !own.some(account => account.entryId === entry.id));
+			if (found.length && (isWaiting || await store.jsMember(userId))) {
+				for (const entry of found) await reportMatch(store, entry, userId, isWaiting ? "applied" : "joined", ping);
+			}
+			if (!isNew || !isWaiting) continue;
+			const who = `${userMention(userId)} (${escapeMarkdown(username ?? "unknown")}) applied to join the server.`;
+			const known = own.find(account => account.status === AccountStatus.Same);
+			if (known) {
+				const entry = getEntry(store.guild.id, known.entryId);
+				await postForReview(store, {
+					content: `${who} That account belongs to ${bold(escapeMarkdown(entry.ign))}, who is on the blacklist. I haven't changed their application.`,
+					embeds: [getPlayerEmbed(entry, getApprovedReports(entry)).addFields(getHistoryLink(entry))],
+					components: [],
+				});
+			}
+			await mentionReportedApplicant(store, who, userId, keys);
+			await mentionRemovedApplicant(store, who, userId, keys);
+		}
 	}
 
-	async function postMatch(store: Store, entry: DbBlacklistEntry, account: DbBlacklistAccount, isWaiting: boolean) {
-		const message = await postForReview(store, {
-			...getMatchView(entry, account),
-			content: isWaiting
-				? "Someone in a queue has the same name as a player on the blacklist. They keep their spot until you answer."
-				: "Someone with the same name as a player on the blacklist tried to use the queues. They can't until you answer.",
+	/** The report may be right, so the reviewers should look at it before this person is let in. */
+	async function mentionReportedApplicant(store: Store, who: string, applicantId: Snowflake, keys: Set<string>) {
+		// Players on the blacklist have been asked about already
+		const reports = getReports(store.guild.id, ReportStatus.Waiting)
+			.filter(({ ign, ignKey, userId }) => (userId ? userId === applicantId : keys.has(ignKey) && !findByName(store.guild.id, ign)));
+		if (!reports.length) return;
+		const names = [...new Set(reports.map(({ ign }) => bold(escapeMarkdown(ign))))].join(" and ");
+		await postForReview(store, {
+			content: `${who} They could be ${names}, who was reported. Nobody has approved or declined that yet, so check it before you let them in. I haven't changed their application.`,
+			embeds: [new EmbedBuilder().setTitle(`Waiting reports (${reports.length})`).setDescription(listReports(reports))],
+			components: [],
 		});
+	}
+
+	/** They aren't on the blacklist any more, so this doesn't ping anyone. */
+	async function mentionRemovedApplicant(store: Store, who: string, applicantId: Snowflake, keys: Set<string>) {
+		for (const removed of getRemoved(store.guild.id)) {
+			const isAccount = removed.userIds.includes(applicantId);
+			if (!isAccount && !keys.has(removed.ignKey)) continue;
+			const name = bold(escapeMarkdown(removed.ign));
+			await postForReview(store, {
+				content: `${who} ${isAccount ? `That account belongs to ${name}` : `They have the same name as ${name}`}, who used to be on the blacklist. ${userMention(removed.removedBy)} took them off on <t:${Math.floor(Number(removed.time) / 1000)}:D>. They can use the queues, and I haven't changed their application.`,
+				embeds: [getPlayerEmbed(removed, getReports(store.guild.id, ReportStatus.Approved).filter(({ ignKey }) => ignKey === removed.ignKey))],
+				components: [row(button(`${FORGET_ID}:${removed.id}`, "Don't mention them again", ButtonStyle.Secondary))],
+			}, false);
+		}
+	}
+
+	export async function tellReviewers(store: Store, content: string) {
+		await postForReview(store, { content, embeds: [], components: [] });
+	}
+
+	/** When an application is rejected or withdrawn, there's nothing left to ask. Members may have applied before, so their questions stay. */
+	export async function dropApplicantQuestions(store: Store, userId: Snowflake, why: string) {
+		if (getApplications(store.guild.id, userId).length || await store.jsMember(userId)) return;
+		const open = getAccounts(store.guild.id).filter(account => account.userId === userId && account.status === AccountStatus.Possible);
+		if (!open.length) return;
+		db.delete(BLACKLIST_ACCOUNT_TABLE).where(inArray(BLACKLIST_ACCOUNT_TABLE.id, open.map(({ id }) => id))).run();
+		await closeMatches(store, open, why);
+	}
+
+	async function reportMatch(store: Store, entry: DbBlacklistEntry, userId: Snowflake, where: keyof typeof MATCH_TEXTS, ping = true) {
+		const account = db.insert(BLACKLIST_ACCOUNT_TABLE)
+			.values({ guildId: store.guild.id, entryId: entry.id, userId, status: AccountStatus.Possible, time: BigInt(Date.now()) })
+			.onConflictDoNothing().returning().get();
+		if (!account) return;
+		await postMatch(store, entry, account, where, ping);
+	}
+
+	async function postMatch(store: Store, entry: DbBlacklistEntry, account: DbBlacklistAccount, where: keyof typeof MATCH_TEXTS, ping = true) {
+		const message = await postForReview(store, { ...getMatchView(entry, account), content: MATCH_TEXTS[where] }, ping);
 		if (message) db.update(BLACKLIST_ACCOUNT_TABLE).set({ channelId: message.channelId, messageId: message.id }).where(eq(BLACKLIST_ACCOUNT_TABLE.id, account.id)).run();
 	}
 
@@ -271,7 +372,7 @@ export namespace GuildBlacklistUtils {
 	async function repostMatches(store: Store, guildId: Snowflake, userId?: Snowflake) {
 		for (const account of getAccounts(guildId)) {
 			if (account.status !== AccountStatus.Possible || account.messageId || (userId && account.userId !== userId)) continue;
-			await postMatch(store, getEntry(guildId, account.entryId), account, false);
+			await postMatch(store, getEntry(guildId, account.entryId), account, isApplying(guildId, account.userId) ? "applied" : "queue");
 		}
 	}
 
@@ -280,7 +381,7 @@ export namespace GuildBlacklistUtils {
 
 	/** Nobody is kept out because of a report that hasn't been checked, but the reviewers should know that the player may be here. */
 	async function mentionWaitingReport(store: Store, member: GuildMember) {
-		const keys = getNameKeys(member);
+		const keys = getNameKeys(store.guild.id, member);
 		const report = getReports(store.guild.id, ReportStatus.Waiting).find(({ ignKey, userId }) => keys.has(ignKey) && !userId);
 		if (!report || mentioned.has(`${report.id}:${member.id}`)) return;
 		mentioned.add(`${report.id}:${member.id}`);
@@ -309,12 +410,14 @@ export namespace GuildBlacklistUtils {
 
 	/** Takes their accounts out of the queues, and asks about people who are waiting with the same name. */
 	async function enforce(store: Store, entry: DbBlacklistEntry) {
+		db.delete(BLACKLIST_REMOVED_TABLE).where(and(eq(BLACKLIST_REMOVED_TABLE.guildId, entry.guildId), eq(BLACKLIST_REMOVED_TABLE.ignKey, entry.ignKey))).run();
 		const accounts = getAccounts(store.guild.id).filter(account => account.entryId === entry.id && account.status === AccountStatus.Same);
 		for (const { userId } of accounts) await removeFromQueues(store, userId);
 		for (const userId of new Set(store.dbMembers().map(member => member.userId))) {
 			const member = await store.jsMember(userId);
-			if (member && findNewMatches(store.guild.id, member).some(({ id }) => id === entry.id)) await reportMatch(store, entry, member, true);
+			if (member && findNewMatches(store.guild.id, member).some(({ id }) => id === entry.id)) await reportMatch(store, entry, userId, "waiting");
 		}
+		await askAboutApplicants(store, getApplications(store.guild.id), { onlyEntry: entry });
 	}
 
 	// ====================================================================
@@ -363,16 +466,41 @@ export namespace GuildBlacklistUtils {
 		return entry;
 	}
 
+	/** Remembers them, so that the reviewers know if they apply to join again. */
 	export async function remove(store: Store, actor: GuildMember, id: bigint) {
 		const entry = getEntry(store.guild.id, id);
 		const accounts = getAccounts(store.guild.id).filter(account => account.entryId === id);
 		db.delete(BLACKLIST_ACCOUNT_TABLE).where(eq(BLACKLIST_ACCOUNT_TABLE.entryId, id)).run();
 		db.update(BLACKLIST_REPORT_TABLE).set({ entryId: null }).where(eq(BLACKLIST_REPORT_TABLE.entryId, id)).run();
 		db.delete(BLACKLIST_ENTRY_TABLE).where(eq(BLACKLIST_ENTRY_TABLE.id, id)).run();
+		db.insert(BLACKLIST_REMOVED_TABLE).values({
+			guildId: entry.guildId,
+			ign: entry.ign,
+			ignKey: entry.ignKey,
+			reason: entry.reason,
+			categories: entry.categories,
+			userIds: accounts.filter(({ status }) => status === AccountStatus.Same).map(({ userId }) => userId),
+			removedBy: actor.id,
+			time: BigInt(Date.now()),
+		}).run();
 		record(store, actor.id, `took ${entry.ign} off the blacklist`);
 		await closeMatches(store, accounts, `${escapeMarkdown(entry.ign)} was taken off the blacklist.`);
 		await refreshWaiting(store, entry.ignKey);
 		return entry;
+	}
+
+	/** Players who were taken off the blacklist, newest first. */
+	export function getRemoved(guildId: Snowflake): DbBlacklistRemoved[] {
+		return db.select().from(BLACKLIST_REMOVED_TABLE).where(eq(BLACKLIST_REMOVED_TABLE.guildId, guildId)).orderBy(desc(BLACKLIST_REMOVED_TABLE.time)).all();
+	}
+
+	/** Nobody hears about them again, unless they're put back on the blacklist. */
+	export function forget(store: Store, actor: GuildMember, id: bigint) {
+		const removed = getRemoved(store.guild.id).find(player => player.id === id);
+		if (!removed) throw problem("They've already been forgotten, or they're back on the blacklist.");
+		db.delete(BLACKLIST_REMOVED_TABLE).where(eq(BLACKLIST_REMOVED_TABLE.id, id)).run();
+		record(store, actor.id, `forgot that ${removed.ign} used to be on the blacklist`);
+		return removed;
 	}
 
 	export function removeAccount(store: Store, actor: GuildMember, accountId: bigint) {
@@ -386,7 +514,7 @@ export namespace GuildBlacklistUtils {
 
 	function getAccount(guildId: Snowflake, id: bigint) {
 		const account = db.select().from(BLACKLIST_ACCOUNT_TABLE).where(and(eq(BLACKLIST_ACCOUNT_TABLE.guildId, guildId), eq(BLACKLIST_ACCOUNT_TABLE.id, id))).get();
-		if (!account) throw problem("They're no longer on the blacklist.");
+		if (!account) throw problem("This is out of date, because that player was changed or taken off the blacklist.");
 		return account;
 	}
 
@@ -396,12 +524,32 @@ export namespace GuildBlacklistUtils {
 		if (account.status !== AccountStatus.Possible) throw problem("Someone has already answered this.");
 		const entry = getEntry(store.guild.id, account.entryId);
 		db.update(BLACKLIST_ACCOUNT_TABLE).set({ status: isSame ? AccountStatus.Same : AccountStatus.Different }).where(eq(BLACKLIST_ACCOUNT_TABLE.id, accountId)).run();
-		const name = (await store.jsMember(account.userId))?.displayName ?? "someone";
+		const name = await getPersonName(store, account.userId);
 		record(store, actor.id, isSame ? `confirmed that ${name} is ${entry.ign} from the blacklist` : `said that ${name} isn't ${entry.ign} from the blacklist`);
 		if (isSame) await removeFromQueues(store, account.userId);
-		await closeMatches(store, [account], `${userMention(actor.id)} said this ${isSame ? "is" : "isn't"} ${escapeMarkdown(entry.ign)}. ${isSame ? "They can't use the queues." : "They can use the queues."}`);
+		await closeMatches(store, [account], `${userMention(actor.id)} said this ${isSame ? "is" : "isn't"} ${escapeMarkdown(entry.ign)}. ${isSame ? "They can't use the queues." : "They can use the queues."}`,
+			[row(button(`${UNDO_ID}:${account.id}`, "Undo", ButtonStyle.Secondary))]);
+		return { entry, name, isApplying: isApplying(store.guild.id, account.userId) };
+	}
+
+	/** Asks again, in the same message if it's still there. Also works for an account that was linked or removed without a question. */
+	export async function undoAnswer(store: Store, actor: GuildMember, accountId: bigint) {
+		const account = getAccount(store.guild.id, accountId);
+		if (account.status === AccountStatus.Possible) throw problem("This was already undone.");
+		const entry = getEntry(store.guild.id, account.entryId);
+		db.update(BLACKLIST_ACCOUNT_TABLE).set({ status: AccountStatus.Possible }).where(eq(BLACKLIST_ACCOUNT_TABLE.id, accountId)).run();
+		const name = await getPersonName(store, account.userId);
+		record(store, actor.id, `took back the answer about ${name} and ${entry.ign} from the blacklist`);
+		const view = { ...getMatchView(entry, account), content: `${userMention(actor.id)} took back the last answer. They can't join a queue until someone answers again, but keep a spot they already have.` };
+		if (!await editMessage(store, account, view)) {
+			const message = await postForReview(store, view, false);
+			db.update(BLACKLIST_ACCOUNT_TABLE).set({ channelId: message?.channelId ?? null, messageId: message?.id ?? null }).where(eq(BLACKLIST_ACCOUNT_TABLE.id, accountId)).run();
+		}
 		return { entry, name };
 	}
+
+	/** People who applied may not be in the server. */
+	const getPersonName = async (store: Store, userId: Snowflake) => (await store.jsMember(userId))?.displayName ?? getApplication(store.guild.id, userId)?.username ?? "someone";
 
 	// ====================================================================
 	//                                Reports
@@ -657,7 +805,7 @@ export namespace GuildBlacklistUtils {
 	export async function handleButton(inter: ButtonInteraction): Promise<boolean> {
 		const [action, id] = inter.customId.split(":");
 		const { store, member } = inter;
-		const reviewing = [APPROVE_ID, DECLINE_ID, SAME_ID, DIFFERENT_ID, EDIT_ID, REMOVE_ID, REMOVE_SURE_ID];
+		const reviewing = [APPROVE_ID, DECLINE_ID, SAME_ID, DIFFERENT_ID, UNDO_ID, FORGET_ID, EDIT_ID, REMOVE_ID, REMOVE_SURE_ID];
 		if (reviewing.includes(action)) verifyCanReview(store, member);
 
 		switch (action) {
@@ -679,10 +827,21 @@ export namespace GuildBlacklistUtils {
 			case SAME_ID:
 			case DIFFERENT_ID: {
 				await inter.deferReply({ ephemeral: true });
-				const { entry, name } = await answerMatch(store, member, BigInt(id), action === SAME_ID);
+				const { entry, name, isApplying } = await answerMatch(store, member, BigInt(id), action === SAME_ID);
 				await inter.respond(action === SAME_ID
-					? `Done. ${escapeMarkdown(name)} can't use the queues, even if they change their name.`
-					: `Done. ${escapeMarkdown(name)} can use the queues, and I won't ask about them and ${escapeMarkdown(entry.ign)} again.`);
+					? `Done. ${escapeMarkdown(name)} can't use the queues, even if they change their name.${isApplying ? " Their application is still waiting, so reject it in Discord if you don't want them to join." : ""}`
+					: `Done. ${escapeMarkdown(name)} can use the queues, and I won't ask about them and ${escapeMarkdown(entry.ign)} again. If that was a mistake, press Undo on the message.`);
+				break;
+			}
+			case UNDO_ID: {
+				await inter.deferReply({ ephemeral: true });
+				const { name } = await undoAnswer(store, member, BigInt(id));
+				await inter.respond(`Undone. Answer again about ${escapeMarkdown(name)} whenever you're ready. They can't join a queue until then.`);
+				break;
+			}
+			case FORGET_ID: {
+				const removed = forget(store, member, BigInt(id));
+				await inter.update({ content: `${inter.message.content}\n\nI won't mention ${bold(escapeMarkdown(removed.ign))} again unless they're put back on the blacklist.`, components: [] });
 				break;
 			}
 			case EDIT_ID: {
@@ -693,7 +852,7 @@ export namespace GuildBlacklistUtils {
 			case REMOVE_ID: {
 				const entry = getEntry(inter.guildId, BigInt(id));
 				await inter.update({
-					content: `Take ${bold(escapeMarkdown(entry.ign))} off the blacklist? They'll be able to use the queues again.`,
+					content: `Take ${bold(escapeMarkdown(entry.ign))} off the blacklist? They'll be able to use the queues again. I'll remember them, and tell you here if they apply to join the server again.`,
 					components: [row(button(`${REMOVE_SURE_ID}:${id}`, "Take them off", ButtonStyle.Danger))],
 				});
 				break;
@@ -756,22 +915,24 @@ export namespace GuildBlacklistUtils {
 		}) || undefined;
 	}
 
-	async function editMessage(store: Store, { channelId, messageId }: { channelId: Snowflake, messageId: Snowflake }, view: object) {
-		if (!messageId) return;
+	async function editMessage(store: Store, { channelId, messageId }: { channelId: Snowflake, messageId: Snowflake }, view: object): Promise<boolean> {
+		if (!messageId) return false;
 		const channel = await store.guild.channels.fetch(channelId).catch(() => null) as GuildTextBasedChannel;
-		await channel?.messages.edit(messageId, { ...view, allowedMentions: { parse: [] } }).catch(() => null); // it may have been deleted
+		return Boolean(await channel?.messages.edit(messageId, { ...view, allowedMentions: { parse: [] } }).catch(() => null)); // it may have been deleted
 	}
 
-	async function closeMatches(store: Store, accounts: DbBlacklistAccount[], content: string) {
+	async function closeMatches(store: Store, accounts: DbBlacklistAccount[], content: string, components: ActionRowBuilder<ButtonBuilder>[] = []) {
 		for (const account of accounts) {
-			if (account.status === AccountStatus.Possible) await editMessage(store, account, { content, components: [] });
+			if (account.status === AccountStatus.Possible) await editMessage(store, account, { content, components });
 		}
 	}
 
 	function getReportView(report: DbBlacklistReport) {
 		const others = getOtherReports(report);
 		const isWaiting = report.status === ReportStatus.Waiting;
+		const applicants = isWaiting && !report.userId ? getApplicants(report.guildId, report.ignKey).slice(0, 10) : [];
 		const entry = isWaiting && findByName(report.guildId, report.ign);
+		const listed = entry || (report.entryId && getEntry(report.guildId, report.entryId));
 		const embed = new EmbedBuilder()
 			.setTitle(escapeMarkdown(report.ign))
 			.setDescription(describeReason(report.reason))
@@ -779,6 +940,7 @@ export namespace GuildBlacklistUtils {
 				...(entry ? [{ name: "Already on the blacklist", value: `${getCategoryNames(entry.categories).join(", ") || "No category yet"}. Approving adds this report to their history.` }] : []),
 				...(report.categories.length ? [{ name: "Categories", value: getCategoryNames(report.categories).join(", ") }] : []),
 				{ name: "Guild", value: escapeMarkdown(report.guildName ?? "Not given"), inline: true },
+				...(applicants.length ? [{ name: "Gave this name when they applied to join", value: applicants.map(id => userMention(id)).join(" ") }] : []),
 				...(report.userId ? [{ name: "Their Discord", value: userMention(report.userId), inline: true }] : []),
 				{ name: "Reported by", value: report.reporterId ? `${userMention(report.reporterId)} (${escapeMarkdown(report.reporterName)})` : escapeMarkdown(report.reporterName), inline: true },
 				...(report.witnesses.length ? [{ name: "Seen by", value: report.witnesses.map(id => userMention(id)).join(" ") }] : []),
@@ -787,12 +949,21 @@ export namespace GuildBlacklistUtils {
 		if (report.status !== ReportStatus.Waiting) {
 			embed.addFields({ name: report.status === ReportStatus.Approved ? "Approved by" : "Declined by", value: `${userMention(report.decidedBy)}${report.note ? `: ${escapeMarkdown(report.note)}` : ""}` });
 		}
+		if (listed) embed.addFields(getHistoryLink(listed));
 		return {
 			embeds: [embed],
 			components: isWaiting
 				? [row(button(`${APPROVE_ID}:${report.id}`, "Approve", ButtonStyle.Danger), button(`${DECLINE_ID}:${report.id}`, "Decline", ButtonStyle.Secondary))]
 				: [],
 		};
+	}
+
+	/** What a player did, for messages about someone who could be them. */
+	function getPlayerEmbed({ ign, categories, reason }: Pick<DbBlacklistEntry, "ign" | "categories" | "reason">, reports: DbBlacklistReport[]) {
+		return new EmbedBuilder()
+			.setTitle(escapeMarkdown(ign))
+			.setDescription(`${getCategoryNames(categories).join(", ")}\n${describeReason(reason)}`)
+			.addFields(reports.length ? [{ name: `Reports about them (${reports.length})`, value: listReports(reports) }] : []);
 	}
 
 	/** One line for each report, as many as fit. */
@@ -812,11 +983,25 @@ export namespace GuildBlacklistUtils {
 		return lines.join("\n");
 	}
 
+	/** A link to everything about them, or nothing if the website is off. Discord may refuse buttons to localhost, so it's text. */
+	function getHistoryLink(entry: DbBlacklistEntry) {
+		const link = WebsiteLinkUtils.getPlayerLink(entry.id);
+		return link ? [{ name: "Full history", value: `[Open ${escapeMarkdown(entry.ign)} on the website](${link})` }] : [];
+	}
+
+	/** Every approved report about a player, newest first. */
+	function getApprovedReports(entry: DbBlacklistEntry) {
+		return [getSource(entry), ...getHistory(entry)].filter(Boolean).reverse();
+	}
+
 	function getMatchView(entry: DbBlacklistEntry, account: DbBlacklistAccount) {
+		const reports = getApprovedReports(entry);
+		const application = getApplication(account.guildId, account.userId);
 		return {
 			embeds: [new EmbedBuilder()
 				.setTitle(`Is this ${escapeMarkdown(entry.ign)}?`)
-				.setDescription(`${userMention(account.userId)}\n\n${bold(`Why ${escapeMarkdown(entry.ign)} is on the blacklist`)}\n${describeReason(entry.reason)}`)],
+				.setDescription(`${userMention(account.userId)}${application?.username ? ` (${escapeMarkdown(application.username)})` : ""}${application?.answer ? `\nName on their application: ${escapeMarkdown(application.answer)}` : ""}\n\n${bold(`Why ${escapeMarkdown(entry.ign)} is on the blacklist`)}\n${getCategoryNames(entry.categories).join(", ")}\n${describeReason(entry.reason)}`)
+				.addFields(...(reports.length ? [{ name: `Reports about them (${reports.length})`, value: listReports(reports) }] : []), ...getHistoryLink(entry))],
 			components: [row(
 				button(`${SAME_ID}:${account.id}`, "Yes, keep them out", ButtonStyle.Danger),
 				button(`${DIFFERENT_ID}:${account.id}`, "No, let them in", ButtonStyle.Secondary)
@@ -851,7 +1036,8 @@ export namespace GuildBlacklistUtils {
 					{
 						name: entry.reporterName ? "Approved by" : "Added by",
 						value: `${userMention(entry.addedBy)}, ${added}${entry.reporterName ? `. Reported by ${escapeMarkdown(entry.reporterName)}` : ""}`,
-					}
+					},
+					...getHistoryLink(entry)
 				)],
 			components: canReview(store, member)
 				? [row(button(`${EDIT_ID}:${entry.id}`, "Edit", ButtonStyle.Primary), button(`${REMOVE_ID}:${entry.id}`, "Take off the blacklist", ButtonStyle.Danger))]

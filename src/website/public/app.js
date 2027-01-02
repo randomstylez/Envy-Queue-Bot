@@ -1,4 +1,4 @@
-import { createBlacklistView } from "/blacklist-view.js";
+import { createBlacklistView, getLinkedPlayer } from "/blacklist-view.js";
 import { busyTimes, button, DAY_NAMES, duration, h, plural, queueFilter, waitTimes } from "/shared.js";
 
 const POLL_MS = 3000;
@@ -17,7 +17,7 @@ let person;
 let lastJson = "";
 let loggedOut = false;
 let offline = false;
-let view = "queues";
+let view = getLinkedPlayer() ? "blacklist" : "queues";
 let search = "";
 let openPerson = null;
 let month = null; // YYYY-MM
@@ -166,6 +166,7 @@ function loginPage() {
 		problem === "access" && h("p", { class: "problem", role: "alert" }, "You don't have access. Only people on the bot's admin list can use this site."),
 		problem === "login" && h("p", { class: "problem", role: "alert" }, "The login didn't work. Try again. If it keeps happening, check the bot's log."),
 		h("a", { href: "/login" }, "Log in with Discord"),
+		getLinkedPlayer() && h("p", { class: "muted small" }, "Not a queue admin? ", h("a", { class: "plain", href: `/blacklist#${getLinkedPlayer()}` }, "Open this player on the page for members")),
 		h("p", { class: "muted small" }, "Looking for the queue times? ", h("a", { class: "plain", href: "/times" }, "Open queue times"))
 	);
 }
@@ -788,10 +789,12 @@ function blacklistPage() {
 			h("div", {}, h("h1", {}, "Blacklist"), h("p", { class: "muted" }, "These players can't use any queue. ", h("a", { class: "plain", href: "/blacklist" }, "Open the page for members"))),
 			h("div", { class: "row-buttons" },
 				canReview && button("Add a player", () => openPlayer(), { class: "outline", "data-key": "add-player" }),
+				canSetUp && button("Join applications", openApplications, { class: "outline", "data-key": "applications" }),
 				canSetUp && button("Settings", openBlacklistSettings, { class: "outline", "aria-label": "Blacklist settings", "data-key": "blacklist-settings" }))
 		),
 		!canReview && h("p", { class: "notice" }, "You can see the blacklist, but only people with the role for reviewing reports can change it."),
 		!isSetUp && h("p", { class: "notice" }, "Members can't report players yet. ", canSetUp ? "Press Settings to choose who reviews reports and where they're sent." : "A server administrator has to choose who reviews reports."),
+		blacklist.applicationProblem && h("p", { class: "notice" }, `I can't check applications to join right now. ${blacklist.applicationProblem}`),
 		drawBlacklist(blacklist, {
 			canReview,
 			edit: openPlayer,
@@ -800,6 +803,8 @@ function blacklistPage() {
 			approve: openApprove,
 			decline: openDecline,
 			deleteDeclined: openDeleteDeclined,
+			undo: id => act({ type: "undoMatch", id }),
+			forget: player => act({ type: "forgetPlayer", id: player.id }),
 			answer: (match, isSame) => act({ type: "answerMatch", id: match.id, isSame }),
 		})
 	);
@@ -849,7 +854,7 @@ function openRemovePlayer(entry) {
 	openDialog({
 		title: `Take ${entry.ign} off the blacklist?`,
 		submitLabel: "Remove",
-		content: h("p", {}, "They'll be able to use the queues again."),
+		content: h("p", {}, "They'll be able to use the queues again. I'll remember them under Taken off, and tell the reviewers if they apply to join the server again."),
 		onsubmit: showError => act({ type: "removePlayer", id: entry.id }, showError),
 	});
 }
@@ -903,6 +908,45 @@ function openPlayer(entry) {
 			return act({ type: entry ? "savePlayer" : "addPlayer", id: entry?.id, ign: ign.value, guild: guild.value, categories: categories.get(), reason: reason.value, userId }, showProblem);
 		},
 	});
+}
+
+/** Chooses which question on Discord's join form has people's names in the game. */
+async function openApplications() {
+	const content = h("div", { class: "stack" }, h("p", { class: "muted" }, "Asking Discord for the questions..."));
+	openDialog({
+		title: "Join applications",
+		submitLabel: "Turn on",
+		content: h("div", { class: "scroll" },
+			h("p", {}, "People give their name in the game when they apply to join the server. I can save that name and check it against the blacklist, before they're let in and later on."),
+			h("p", { class: "muted small" }, "Only the answers to the questions you choose are saved. I never approve or reject anyone."),
+			content),
+		onsubmit: showError => act({ type: "saveApplications", isOn: true, questions: [...content.querySelectorAll("input:checked")].map(box => box.value) }, showError),
+	});
+	const submit = dialog.querySelector('button[type="submit"]');
+	submit.disabled = true;
+	const form = submit.form;
+	let result;
+	try {
+		result = await request("/api/applications");
+	}
+	catch (error) {
+		result = { problem: error.known ? error.message : "I couldn't reach the bot.", questions: [] };
+	}
+	if (!form.isConnected) return; // closed in the meantime
+	const { isOn } = result;
+	submit.textContent = isOn ? "Save" : "Turn on";
+	submit.disabled = !result.questions.length;
+	content.replaceChildren(...[
+		isOn && h("p", { class: "on" }, `On. ${plural(result.saved, "name", "names")} saved.`),
+		result.problem && h("p", { class: "error", role: "alert" }, result.problem),
+		result.questions.length > 0 && h("fieldset", {}, h("legend", {}, "Which question asks for their name in the game?"),
+			h("div", { class: "checks questions" }, result.questions.map(({ label, count }) => h("label", {},
+				h("input", { type: "checkbox", value: label, checked: result.chosen.includes(label) }),
+				h("span", {}, label, h("small", {}, result.total ? `In ${count} of the last ${plural(result.total, "application", "applications")}` : "No recent applications")))))),
+		result.questions.length > 0 && h("p", { class: "muted small" }, "If the form was changed, choose the old question too, so older applications can be read. A new question shows up here after the first person has answered it."),
+		!result.questions.length && !result.problem && h("p", {}, "Nobody has applied yet. Come back after the first application."),
+		isOn && button("Turn off and delete the saved names", () => act({ type: "saveApplications", isOn: false }, message => { dialog.querySelector(".error").textContent = message; }), { class: "danger" }),
+	].filter(Boolean));
 }
 
 function openBlacklistSettings() {
@@ -1238,3 +1282,8 @@ dialog.addEventListener("mousedown", event => {
 });
 
 poll();
+
+// A link to a player, opened while the site was already open in this tab
+window.addEventListener("hashchange", () => {
+	if (getLinkedPlayer() && !loggedOut) openPage("blacklist");
+});

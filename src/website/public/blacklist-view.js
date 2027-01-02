@@ -13,14 +13,38 @@ function withLinks(text) {
 		: part));
 }
 
+/** The player that a link from Discord is about, like /#player-12. Remembered for this tab, because logging in leaves the page. */
+export function getLinkedPlayer() {
+	const linked = location.hash.match(/^#(player-\d+)$/)?.[1];
+	try {
+		if (linked) sessionStorage.setItem("player", linked);
+		return linked ?? sessionStorage.getItem("player");
+	}
+	catch {
+		return linked;
+	}
+}
+
+function forgetLinkedPlayer() {
+	history.replaceState(null, "", location.pathname);
+	try {
+		sessionStorage.removeItem("player");
+	}
+	catch {
+		// it wasn't saved either
+	}
+}
+
 /** Keeps track of what's open. `redraw` draws the whole page again. */
 export function createBlacklistView(redraw) {
 	let tab = null;
 	let search = "";
 	let category = "";
+	let isGone = false; // the link was about someone who isn't on the blacklist any more
 	let chosen = null; // what they clicked. Otherwise the first one is shown, except on a phone.
 
 	function choose(key) {
+		isGone = false;
 		chosen = key;
 		redraw();
 		document.querySelector(".bl-detail")?.scrollTo(0, 0);
@@ -46,9 +70,9 @@ export function createBlacklistView(redraw) {
 			...data.matches.map(match => ({
 				key: `match-${match.id}`,
 				title: match.ign,
-				side: "Same name",
+				side: match.isApplying ? "Applying to join" : "Same name",
 				line: `Is ${match.name} the same person?`,
-				isFound: matches([match.ign, match.name, match.reason]),
+				isFound: matches([match.ign, match.name, match.answer, match.reason]),
 				detail: () => matchDetail(match, actions),
 			})),
 			...data.reports.map(report => ({
@@ -70,15 +94,32 @@ export function createBlacklistView(redraw) {
 			detail: () => reportDetail(report, names, actions, true),
 		})) : [];
 
+		const removed = actions ? data.removed.map(player => ({
+			key: `removed-${player.id}`,
+			title: player.ign,
+			side: dayOf(player.time),
+			line: names(player.categories).join(", "),
+			isFound: matches([player.ign, player.reason, ...player.discord, ...names(player.categories)]),
+			detail: () => removedDetail(player, names, actions),
+		})) : [];
+
+		const linked = getLinkedPlayer();
+		if (linked) {
+			forgetLinkedPlayer();
+			tab = "players";
+			chosen = linked;
+			isGone = !players.some(({ key }) => key === linked);
+		}
 		// Only chosen once, so the page doesn't change by itself when a report comes in
 		tab ??= reviews.length && actions.canReview ? "reviews" : "players";
-		const tabs = { reviews: ["To review", reviews, "Nothing to review."], players: ["Players", players, "Nobody is on the blacklist."], declined: ["Declined", declined, "No declined reports in the last 90 days."] };
+		const tabs = { reviews: ["To review", reviews, "Nothing to review."], players: ["Players", players, "Nobody is on the blacklist."], declined: ["Declined", declined, "No declined reports in the last 90 days."], removed: ["Taken off", removed, "Nobody has been taken off the blacklist."] };
 		const [, all, empty] = tabs[tab];
 		const rows = all.filter(row => row.isFound);
 		const picked = rows.find(({ key }) => key === chosen);
 		const shown = picked ?? rows[0];
 
 		return [
+			isGone && h("p", { class: "notice" }, "The player from that link isn't on the blacklist any more."),
 			h("div", { class: "bl-bar" },
 				actions && h("div", { class: "tabs", role: "group", "aria-label": "Show" }, Object.entries(tabs).map(([key, [label, list]]) => button(`${label} (${list.length})`, () => {
 					tab = key;
@@ -148,6 +189,8 @@ function playerDetail(entry, names, actions) {
 			["Guild", entry.guild ?? "Not known"],
 			["Categories", entry.categories.length ? chips(names(entry.categories)) : "None yet"],
 			["Discord", entry.accounts?.map(({ name }) => name).join(", ")],
+			["Not them", entry.others?.length > 0 && h("span", { class: "bl-others" }, entry.others.map(({ id, name }) => h("span", {}, name, " ",
+				actions.canReview && button("Undo", () => actions.undo(id), { class: "link", "aria-label": `Undo: ${name} isn't ${entry.ign}`, "data-key": `undo-${id}` }))))],
 			[entry.reporter ? "Approved by" : "Added by", entry.by],
 		],
 		h("h3", {}, reports.length ? `What they did (${reports.length + 1})` : "What they did"),
@@ -169,6 +212,7 @@ function reportDetail(report, names, actions, isDeclined) {
 			["Reported by", `${report.reporter}, ${dayOf(report.time)}`],
 			["Seen by", report.witnesses.join(", ")],
 			["Discord", report.discord],
+			["Could be", report.applicants?.length > 0 && `${report.applicants.join(", ")}, who gave this name when they applied to join`],
 			["Declined by", isDeclined && `${report.by}${report.note ? `: ${report.note}` : ""}`],
 		],
 		report.listed && h("p", { class: "bl-listed" }, `Already on the blacklist for ${names(report.listed).join(", ") || "no category yet"}. Approving adds this to what they did.`),
@@ -182,6 +226,22 @@ function reportDetail(report, names, actions, isDeclined) {
 	);
 }
 
+/** They can use the queues, but are remembered in case they apply to join again. */
+function removedDetail(player, names, actions) {
+	return detail(
+		player.ign,
+		actions.canReview && [button("Forget", () => actions.forget(player), { "data-key": "bl-forget" })],
+		[
+			["Categories", chips(names(player.categories))],
+			["Discord", player.discord.join(", ")],
+			["Taken off by", `${player.by}, ${dayOf(player.time)}`],
+		],
+		h("p", {}, "They can use the queues. If they apply to join the server again, I'll mention it in the review channel."),
+		h("h3", {}, "Why they were on the blacklist"),
+		h("p", { class: "reason" }, withLinks(player.reason))
+	);
+}
+
 function matchDetail(match, actions) {
 	return detail(
 		`Is this ${match.ign}?`,
@@ -189,8 +249,10 @@ function matchDetail(match, actions) {
 			button("Yes, keep them out", () => actions.answer(match, true), { class: "danger", "data-key": "bl-same" }),
 			button("No, let them in", () => actions.answer(match, false), { "data-key": "bl-different" }),
 		],
-		[["In this server", `${match.name}${match.tag ? ` (@${match.tag})` : ""}`], ["On the blacklist", match.ign]],
-		h("p", {}, "They have the same name. They can't join a queue until this is answered, but keep a spot they already have."),
+		[[match.isApplying ? "Applying to join" : "In this server", `${match.name}${match.tag ? ` (@${match.tag})` : ""}`], ["Their application", match.answer], ["On the blacklist", match.ign]],
+		h("p", {}, match.isApplying
+			? "Their application to join the server is still waiting. Approve or reject it in Discord. This answer only decides if they can use the queues."
+			: "They have the same name. They can't join a queue until this is answered, but keep a spot they already have."),
 		h("h3", {}, `What ${match.ign} did`),
 		h("p", { class: "reason" }, withLinks(match.reason))
 	);

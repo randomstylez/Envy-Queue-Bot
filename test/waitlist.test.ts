@@ -30,6 +30,7 @@ mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
 const { Role } = await import("discord.js");
 const { CLIENT } = await import("../src/client/client.ts");
 const { ClientHandler } = await import("../src/handlers/client.handler.ts");
+const { ApplicationUtils } = await import("../src/utils/application.utils.ts");
 const { COMMANDS } = await import("../src/commands/commands.loader.ts");
 const { Store } = await import("../src/db/store.ts");
 const { db } = await import("../src/db/db.ts");
@@ -69,7 +70,7 @@ function makeChannel(id: string) {
 		send: async (p: any) => { const m = { id: String(++nextId), ...(typeof p === "string" ? { content: p } : check(p)) }; msgs.set(m.id, m); return wrap(m); },
 		messages: {
 			fetch: async (mid: string) => { if (!msgs.has(mid)) throw new Error("404"); return wrap(msgs.get(mid)); },
-			edit: async (mid: string, p: any) => { Object.assign(msgs.get(mid), check(p)); },
+			edit: async (mid: string, p: any) => Object.assign(msgs.get(mid), check(p)),
 			delete: async (mid: string) => { if (!msgs.delete(mid)) throw new Error("404"); },
 		},
 	};
@@ -97,7 +98,19 @@ const member = (u: string) => {
 };
 const VIP = "700000000000000001";
 const role = (id: string, name: string) => Object.defineProperties(Object.create(Role.prototype), { id: { value: id }, name: { value: name }, managed: { value: false } });
+/** Discord's side of applications to join. It pages through approved ones by when they were reviewed. */
+const applications = { all: [] as any[], error: null as any, calls: 0 };
+const getRequests = async (path: string, { query }: any) => {
+	applications.calls++;
+	assert.equal(path, `/guilds/${G}/requests`);
+	if (applications.error) throw applications.error;
+	const status = query.get("status"), before = query.get("before"), limit = Number(query.get("limit"));
+	const time = (request: any) => new Date(request.reviewed_at ?? request.created_at).getTime();
+	const found = applications.all.filter(request => request.application_status === status && (!before || BigInt(time(request)) < (BigInt(before) >> 22n) + 1_420_070_400_000n));
+	return { guild_join_requests: found.sort((a, b) => time(b) - time(a)).slice(0, limit) };
+};
 const guild: any = {
+	client: { rest: { get: getRequests } },
 	id: G, name: "Envy",
 	channels: { cache: new Map([...Object.entries(channels), ["61", { id: "61", type: 2, name: "Party 1" }]]), fetch: async (id: string) => channels[id] ?? null },
 	members: {
@@ -141,7 +154,7 @@ const board = (queueId: number) => main.msgs.get(display(queueId).lastMessageId)
 const boardText = (queueId: number) => JSON.stringify(board(queueId).embeds);
 const boardButtons = (queueId: number) => board(queueId).components.map((r: any) => r.components.map((b: any) => b.label));
 const press = (u: string, id: string, found?: any) => handle(interaction(u, "isButton", {
-	customId: id, message: { id: found?.id, flags: { has: () => Boolean(found?.private) }, delete: async () => { main.msgs.delete(found?.id); } },
+	customId: id, message: { id: found?.id, content: found?.content, flags: { has: () => Boolean(found?.private) }, delete: async () => { main.msgs.delete(found?.id); } },
 }));
 const onBoard = (u: string, id: string, queueId = 1) => press(u, id, { id: display(queueId).lastMessageId });
 const call = (u: string, queueId = 1, channel = "ch-20") => handle(interaction(u, "isModalSubmit", { customId: `call-next:${queueId}`, fields: { getTextInputValue: () => channel } }));
@@ -163,9 +176,9 @@ const getPage = async (session: string, path: string): Promise<any> => (await fe
 const getLog = async (session: string, filters = ""): Promise<any[]> => (await getPage(session, `log?${filters}`)).entries;
 
 test.beforeEach(async () => {
-	for (const table of [schema.ACTIVE_CALL_TABLE, schema.ACCEPTED_CALL_TABLE, schema.READY_CHECK_TABLE, schema.HOLD_TABLE, schema.HOLD_REQUEST_TABLE, schema.MEMBER_TABLE, schema.ARCHIVED_MEMBER_TABLE, schema.DISPLAY_TABLE, schema.MISSED_TABLE, schema.SCHEDULE_TABLE, schema.PRIORITIZED_TABLE, schema.AWAY_TABLE, schema.CALL_DM_OFF_TABLE, schema.WEBSITE_LOG_TABLE, schema.QUEUE_EVENT_TABLE, schema.PERSON_LOG_TABLE, schema.BLACKLISTED_TABLE, schema.WHITELISTED_TABLE, schema.ADMIN_TABLE, schema.BLACKLIST_ACCOUNT_TABLE, schema.BLACKLIST_ENTRY_TABLE, schema.BLACKLIST_REPORT_TABLE]) db.delete(table).run();
+	for (const table of [schema.BLACKLIST_REMOVED_TABLE, schema.ACTIVE_CALL_TABLE, schema.ACCEPTED_CALL_TABLE, schema.READY_CHECK_TABLE, schema.HOLD_TABLE, schema.HOLD_REQUEST_TABLE, schema.MEMBER_TABLE, schema.ARCHIVED_MEMBER_TABLE, schema.DISPLAY_TABLE, schema.MISSED_TABLE, schema.SCHEDULE_TABLE, schema.PRIORITIZED_TABLE, schema.AWAY_TABLE, schema.CALL_DM_OFF_TABLE, schema.WEBSITE_LOG_TABLE, schema.QUEUE_EVENT_TABLE, schema.PERSON_LOG_TABLE, schema.BLACKLISTED_TABLE, schema.WHITELISTED_TABLE, schema.ADMIN_TABLE, schema.BLACKLIST_ACCOUNT_TABLE, schema.BLACKLIST_ENTRY_TABLE, schema.BLACKLIST_REPORT_TABLE, schema.APPLICATION_TABLE]) db.delete(table).run();
 	db.update(schema.QUEUE_TABLE).set({ readyCheckMinutes: null, readyCheckAttempts: 1n, longQueueSize: null, longQueueWaitMinutes: null, longQueueNote: null, holdRoleId: null }).run();
-	db.update(schema.GUILD_TABLE).set({ maxHolds: 0n, holdIntervalMinutes: 1440n, holdMinutes: 30n, readyCheckChannelId: null, awayChannelId: null, awayMessageId: null, logChannelId: null, logScope: null, blacklistRoleId: null, blacklistReviewChannelId: null, blacklistFormChannelId: null, blacklistFormMessageId: null, blacklistViewRoleId: null }).run();
+	db.update(schema.GUILD_TABLE).set({ maxHolds: 0n, holdIntervalMinutes: 1440n, holdMinutes: 30n, readyCheckChannelId: null, awayChannelId: null, awayMessageId: null, logChannelId: null, logScope: null, blacklistRoleId: null, blacklistReviewChannelId: null, blacklistFormChannelId: null, blacklistFormMessageId: null, blacklistViewRoleId: null, applicationsToggle: false, applicationQuestions: [] }).run(); applications.all = []; applications.error = null;
 	main.msgs.clear(); checks.msgs.clear(); log.msgs.clear(); state.cannotSeeChecks.clear(); dms.clear(); privates.length = 0; state.dmsBlocked = false; state.privateFails = false; state.roles.clear(); state.cannotPing = false; state.gone.clear();
 	await redraw();
 	await DisplayUtils.insertDisplays(new Store(guild), new Store(guild).dbQueues(), "51");
@@ -1605,4 +1618,213 @@ test("website: the blacklist", async () => {
 	const logged = (await getLog(owner, "type=blacklist")).map(entry => entry.what).join("\n");
 	for (const text of [/approved the report about Scammer/, /declined the report about Innocent/, /added Thief/, /changed Thief to Thief2/, /took Thief2 off/]) assert.match(logged, text);
 	assert.match((await save({ blacklistRoleId: "", blacklistReviewChannelId: "", blacklistFormChannelId: "" })).message, /Saved/); assert.equal(find(checks, "blacklist-report"), undefined);
+});
+
+// ====================================================================
+//                       Applications to join
+// ====================================================================
+
+const NAME_QUESTION = "What is your IGN?", OLD_QUESTION = "What is your IGN, Level, and Class?";
+function apply(u: string, name: string, { status = "SUBMITTED", question = NAME_QUESTION, daysAgo = 0, heardFrom = "a friend" } = {}) {
+	const time = new Date(Date.now() - daysAgo * 24 * 60 * 60_000).toISOString();
+	const request = {
+		id: String(900000 + applications.all.length), created_at: time, reviewed_at: status === "SUBMITTED" ? null : time, application_status: status, guild_id: G, user_id: u, user: { id: u, username: `applicant${u}` },
+		form_responses: [{ field_type: "TERMS", label: "Rules", values: ["Be nice"], response: true }, { field_type: "TEXT_INPUT", label: "Where or Who (list IGN) did you hear about the server from?", response: heardFrom }, { field_type: "TEXT_INPUT", label: question, response: name }],
+	};
+	applications.all.push(request);
+	return request;
+}
+const sendEvent = async (type: string, d: any) => { await ClientHandler.handleRaw({ t: `GUILD_JOIN_REQUEST_${type}`, d: { guild_id: G, ...d } }); await settle(); };
+const saved = () => db.select().from(schema.APPLICATION_TABLE).all();
+const openQuestions = () => [...log.msgs.values()].filter(m => JSON.stringify(m.components ?? []).includes("blacklist-same"));
+const turnOn = (session: string, questions = [NAME_QUESTION]) => siteAct(session, { type: "saveApplications", isOn: true, questions });
+
+test("applications: turning it on", async () => {
+	const { session: owner } = await logIn("1"); await setUpBlacklist(); const { session: queueAdmin } = await logIn(QUEUE_ADMIN);
+	apply("200", "Newbie"); apply("201", "Veteran 120 Cleric", { status: "APPROVED", question: OLD_QUESTION, daysAgo: 30 }); apply("202", "Nobody", { status: "REJECTED" });
+	const settings = await getPage(owner, "applications");
+	assert.deepEqual(settings.questions.find((question: any) => question.label === NAME_QUESTION), { label: NAME_QUESTION, count: 1 });
+	assert.deepEqual([settings.isOn, settings.total, settings.saved], [false, 2, 0]); assert.doesNotMatch(JSON.stringify(settings), /Newbie|Veteran|a friend|applicant/, "no answers");
+	assert.ok(!settings.questions.some((question: any) => question.label === "Rules"));
+
+	assert.match((await getPage(queueAdmin, "applications")).error, /Administrator/); assert.match((await turnOn(queueAdmin)).error, /Administrator/);
+	assert.match((await turnOn(owner, [])).error, /Choose the question/);
+	await sendEvent("CREATE", { status: "SUBMITTED", request: applications.all[0] }); assert.equal(saved().length, 0, "nothing is saved while it's off");
+
+	assert.match((await turnOn(owner, [NAME_QUESTION, OLD_QUESTION])).message, /names from 2 applications/);
+	assert.deepEqual(saved().map(row => [row.userId, row.answer]).sort(), [["200", "Newbie"], ["201", "Veteran 120 Cleric"]]);
+	assert.match((await siteAct(owner, { type: "saveApplications", isOn: false })).message, /deleted/); assert.equal(saved().length, 0);
+	assert.match((await getLog(owner, "type=blacklist")).map(entry => entry.what).join(), /turned off reading names.*turned on reading names/);
+});
+
+test("applications: without the permission, it says so and changes nothing", async () => {
+	const { session } = await logIn("1"); await setUpBlacklist(); apply("200", "Newbie");
+	const { DiscordAPIError } = await import("discord.js");
+	applications.error = new DiscordAPIError({ message: "Missing Permissions", code: 50013 }, 50013, 403, "GET", "x", {});
+	assert.match((await getPage(session, "applications")).problem, /Kick Members/); assert.match((await turnOn(session)).error, /Kick Members/); assert.equal(saved().length, 0);
+	applications.error = null; await turnOn(session); assert.equal((await getPage(session, "blacklist")).applicationProblem, null);
+	applications.error = new Error("500"); await assert.rejects(ApplicationUtils.refresh(new Store(guild)));
+	assert.match((await getPage(session, "blacklist")).applicationProblem, /couldn't send/); assert.equal(saved().length, 1, "the names stay");
+});
+
+test("applications: someone on the blacklist applies to join", async () => {
+	const { session } = await logIn("1"); await setUpBlacklist(); await turnOn(session); await playerForm(REVIEWER, "Thief", { target: "add" }); log.msgs.clear();
+	state.gone.add("210"); state.gone.add("211"); state.gone.add("212");
+	try {
+		await sendEvent("CREATE", { status: "SUBMITTED", request: apply("211", "Friendly", { heardFrom: "Thief" }) }); assert.equal(openQuestions().length, 0, "the other questions don't count");
+		const request = apply("210", "thief lvl 70");
+		await sendEvent("CREATE", { status: "SUBMITTED", request }); await sendEvent("UPDATE", { status: "SUBMITTED", request }); await ApplicationUtils.refresh(new Store(guild));
+		const [asked] = openQuestions(); assert.equal(openQuestions().length, 1, "only asked once");
+		assert.match(asked.content, /applied to join.*still waiting/); assert.match(asked.embeds[0].description, /applicant210.*Name on their application: thief lvl 70/s);
+		const [match] = (await getPage(session, "blacklist")).matches; assert.deepEqual([match.name, match.tag, match.answer, match.isApplying], ["applicant210", "applicant210", "thief lvl 70", true]);
+		assert.match((await press(REVIEWER, asked.components[0].components[0].custom_id, asked)).text(), /applicant210 can't use.*reject it in Discord/);
+		// They get in anyway, with a completely different name
+		state.gone.delete("210"); request.application_status = "APPROVED"; await sendEvent("UPDATE", { status: "APPROVED", request }); assert.equal(openQuestions().length, 0);
+		await join("210"); assert.deepEqual(waiting(1), []);
+		// And apply again after leaving
+		log.msgs.clear(); await sendEvent("CREATE", { status: "SUBMITTED", request: apply("210", "Somebody") }); assert.match([...log.msgs.values()][0].content, /belongs to \*\*Thief\*\*/);
+
+		// Rejected or withdrawn: nothing left to ask, and the name is deleted
+		for (const how of ["rejected", "withdrawn", "missed"]) {
+			const other = apply("212", "Thief"); await sendEvent("CREATE", { status: "SUBMITTED", request: other }); assert.equal(openQuestions().length, 1, how);
+			other.application_status = "REJECTED";
+			if (how === "rejected") await sendEvent("UPDATE", { status: "REJECTED", request: other });
+			else if (how === "withdrawn") await sendEvent("DELETE", { id: other.id, user_id: "212" });
+			else await ApplicationUtils.refresh(new Store(guild));
+			assert.equal(openQuestions().length, 0, how); assert.ok(!saved().some(row => row.userId === "212"), how);
+		}
+	}
+	finally { state.gone.clear(); }
+});
+
+test("applications: names of people who are already in the server", async () => {
+	const { session } = await logIn("1"); await setUpBlacklist(); await playerForm(REVIEWER, "Thief", { target: "add" }); log.msgs.clear();
+	apply("220", "Thief", { status: "APPROVED" }); apply("221", "Crook, 90, Bandit", { status: "APPROVED", question: OLD_QUESTION }); apply("222", "Thief", { status: "APPROVED" }); state.gone.add("222");
+	try {
+		await turnOn(session, [NAME_QUESTION, OLD_QUESTION]);
+		assert.equal(openQuestions().length, 1, "not about someone who left"); assert.match(openQuestions()[0].content, /^Someone in the server/); assert.deepEqual(openQuestions()[0].allowedMentions.roles, [], "no pings for old ones");
+		await join("220"); assert.deepEqual(waiting(1), []);
+
+		// A report without a Discord account says who it could be, and approving it asks right away
+		await playerForm("10", "Crook"); assert.match(JSON.stringify(find(log, "blacklist-approve").embeds), /Gave this name when they applied.*<@221>/);
+		assert.deepEqual((await getPage(session, "blacklist")).reports[0].applicants, ["Name221"]);
+		await approve(REVIEWER, find(log, "blacklist-approve").customId); assert.equal(openQuestions().length, 2); await join("221"); assert.deepEqual(waiting(1), []);
+		await press(REVIEWER, openQuestions()[1].components[0].components[1].custom_id, openQuestions()[1]); await join("221"); assert.deepEqual(waiting(1), ["221"]);
+		assert.doesNotMatch(JSON.stringify(await getPage(session, "members/blacklist")), /221|Bandit|applicant/);
+	}
+	finally { state.gone.clear(); }
+});
+
+test("blacklist: review messages show what they did before, with a link to the website", async () => {
+	const { session } = await logIn("1"); await setUpBlacklist(); await turnOn(session).catch(() => null);
+	for (const [reason, category] of [["Took the helm", "scammer"], ["Killstealing", "kser"]]) { await playerForm("10", "Thief", { reason }); await approve(REVIEWER, find(log, "blacklist-approve").customId, [category]); }
+	const id = String(entries()[0].id), link = `http://localhost:39871/#player-${id}`;
+	log.msgs.clear(); apply("240", "x"); await turnOn(session);
+	await sendEvent("CREATE", { status: "SUBMITTED", request: apply("241", "Thief") });
+	const text = JSON.stringify(openQuestions()[0].embeds); assert.match(text, /Reports about them \(2\).*KSer.*Killstealing.*Scammer.*Took the helm/); assert.ok(text.includes(link));
+	await playerForm("11", "Thief", { reason: "Again" }); assert.ok(JSON.stringify(find(log, "blacklist-approve").embeds).includes(link), "reports about someone on the list");
+	assert.ok(JSON.stringify((await slash(REVIEWER, "guild-blacklist", "find", { name: "Thief" })).out[0]).includes(link));
+	// Someone who was confirmed before
+	await press(REVIEWER, openQuestions()[0].components[0].components[0].custom_id, openQuestions()[0]); log.msgs.clear();
+	await sendEvent("CREATE", { status: "SUBMITTED", request: apply("241", "Other") }); assert.ok(JSON.stringify([...log.msgs.values()][0]).includes(link));
+	// Without the website, there's no link
+	const url = process.env.WEBSITE_URL; delete process.env.WEBSITE_URL;
+	try { assert.ok(!JSON.stringify((await slash(REVIEWER, "guild-blacklist", "find", { name: "Thief" })).out[0]).includes("Full history")); } finally { process.env.WEBSITE_URL = url; }
+});
+
+test("applications: someone with a waiting report applies to join", async () => {
+	const { session } = await logIn("1"); await setUpBlacklist(); await turnOn(session);
+	await playerForm("10", "Thief", { reason: "Took the helm" }); await playerForm("11", "Thief", { reason: "Again" }); await playerForm("10", "Other", { user: "252" });
+	for (const id of ["250", "251", "252", "253"]) state.gone.add(id);
+	const sent = () => [...log.msgs.values()];
+	try {
+		log.msgs.clear(); const request = apply("250", "Thief lvl 70");
+		await sendEvent("CREATE", { status: "SUBMITTED", request }); await sendEvent("UPDATE", { status: "SUBMITTED", request }); await ApplicationUtils.refresh(new Store(guild));
+		assert.equal(sent().length, 1, "only once"); assert.match(sent()[0].content, /applicant250.*They could be \*\*Thief\*\*, who was reported.*check it before/); assert.equal(sent()[0].allowedMentions.roles.length, 1);
+		assert.match(JSON.stringify(sent()[0].embeds), /Waiting reports \(2\).*Took the helm.*Open/);
+		// A report that names an account is about that account, not about the name
+		log.msgs.clear(); await sendEvent("CREATE", { status: "SUBMITTED", request: apply("251", "Other") }); assert.equal(sent().length, 0);
+		await sendEvent("CREATE", { status: "SUBMITTED", request: apply("252", "Innocent") }); assert.match(sent()[0].content, /They could be \*\*Other/);
+		log.msgs.clear(); await sendEvent("CREATE", { status: "SUBMITTED", request: apply("253", "Friendly") }); assert.equal(sent().length, 0);
+	}
+	finally { for (const id of ["250", "251", "252", "253"]) state.gone.delete(id); }
+});
+
+test("blacklist: undoing an answer", async () => {
+	const { session } = await logIn("1"); await setUpBlacklist(); await playerForm(REVIEWER, "Thief", { target: "add" }); log.msgs.clear();
+	member("16").displayName = "Thief"; await join("16"); const asked = openQuestions()[0]; const [same, different] = asked.components[0].components.map((c: any) => c.custom_id ?? c.customId);
+	assert.match((await press(REVIEWER, different, asked)).text(), /press Undo/); await join("16"); assert.deepEqual(waiting(1), ["16"]);
+	const undo = asked.components[0].components[0]; assert.match(undo.custom_id, /blacklist-undo/);
+	assert.match((await press(QUEUE_ADMIN, undo.custom_id, asked)).text(), /Only people who review/);
+	assert.match((await press(REVIEWER, undo.custom_id, asked)).text(), /Undone.*Thief/); assert.equal(log.msgs.size, 1, "the same message"); assert.equal(openQuestions().length, 1);
+	assert.match(openQuestions()[0].content, /took back the last answer/); assert.deepEqual(waiting(1), ["16"], "keeps the spot");
+	assert.match((await press(REVIEWER, undo.custom_id, asked)).text(), /already undone/);
+	await press(REVIEWER, same, asked); assert.deepEqual(waiting(1), []); await press(REVIEWER, undo.custom_id, asked); await join("16"); assert.deepEqual(waiting(1), [], "kept out until it's answered");
+	// On the website, and after the message was deleted
+	const blacklist = () => getPage(session, "blacklist"); const [match] = (await blacklist()).matches; await siteAct(session, { type: "answerMatch", id: match.id, isSame: false });
+	assert.deepEqual((await blacklist()).entries[0].others, [{ id: match.id, name: "Thief" }]); log.msgs.clear();
+	assert.match((await siteAct(session, { type: "undoMatch", id: match.id })).message, /back in To review/); assert.equal(openQuestions().length, 1, "posted again"); assert.equal((await blacklist()).matches.length, 1);
+	const { session: queueAdmin } = await logIn(QUEUE_ADMIN); assert.match((await siteAct(queueAdmin, { type: "undoMatch", id: match.id })).error, /Only people who review/);
+	// Too late
+	const message = openQuestions()[0]; await press(REVIEWER, message.components[0].components[1].custom_id, message); const late = message.components[0].components[0].custom_id;
+	await siteAct(session, { type: "removePlayer", id: (await blacklist()).entries[0].id }); assert.match((await press(REVIEWER, late, message)).text(), /out of date/);
+});
+
+test("blacklist: players who were taken off are remembered", async () => {
+	const { session } = await logIn("1"); await setUpBlacklist(); await turnOn(session); const blacklist = () => getPage(session, "blacklist");
+	await playerForm(REVIEWER, "Thief", { target: "add", user: "260", reason: "Took the helm" }); await siteAct(session, { type: "removePlayer", id: (await blacklist()).entries[0].id });
+	const [removed] = (await blacklist()).removed; assert.deepEqual([removed.ign, removed.reason, removed.discord.length], ["Thief", "Took the helm", 1]);
+	await join("260"); assert.deepEqual(waiting(1), ["260"], "not kept out");
+	const sent = () => [...log.msgs.values()]; log.msgs.clear();
+	await sendEvent("CREATE", { status: "SUBMITTED", request: apply("260", "NewName") });
+	assert.match(sent()[0].content, /That account belongs to \*\*Thief\*\*, who used to be on the blacklist.*took them off/); assert.deepEqual(sent()[0].allowedMentions.roles, [], "no ping"); assert.match(JSON.stringify(sent()[0].embeds), /Took the helm/);
+	log.msgs.clear(); await sendEvent("CREATE", { status: "SUBMITTED", request: apply("261", "thief") }); assert.match(sent()[0].content, /same name as/); assert.equal(openQuestions().length, 0);
+	// Forgotten
+	assert.match((await press(QUEUE_ADMIN, sent()[0].components[0].components[0].custom_id, sent()[0])).text(), /Only people who review/);
+	const note = sent()[0]; await press(REVIEWER, note.components[0].components[0].custom_id, note); assert.equal((await blacklist()).removed.length, 0);
+	log.msgs.clear(); await sendEvent("CREATE", { status: "SUBMITTED", request: apply("262", "thief") }); assert.equal(sent().length, 0);
+	assert.match((await siteAct(session, { type: "forgetPlayer", id: removed.id })).error, /already been forgotten/);
+	// Back on the blacklist, so not "used to be" any more. Taking them off twice works as well.
+	for (let i = 0; i < 2; i++) { await playerForm(REVIEWER, "Thief", { target: "add" }); assert.equal((await blacklist()).removed.length, 0); await siteAct(session, { type: "removePlayer", id: (await blacklist()).entries[0].id }); assert.equal((await blacklist()).removed.length, 1); }
+	await siteAct(session, { type: "forgetPlayer", id: (await blacklist()).removed[0].id }); assert.equal((await blacklist()).removed.length, 0);
+});
+
+test("applications: applying again after being let in, even if Discord uses the same application", async () => {
+	const { session } = await logIn("1"); await setUpBlacklist(); await turnOn(session); await playerForm(REVIEWER, "Thief", { target: "add", user: "210" }); await playerForm(REVIEWER, "Crook", { target: "add" }); log.msgs.clear();
+	const sent = () => [...log.msgs.values()].map(({ content }) => content);
+	const request: any = apply("210", "x"); await sendEvent("CREATE", { status: "SUBMITTED", request }); assert.equal(sent().length, 1);
+	const setStatus = async (status: string) => { request.application_status = status; await sendEvent("UPDATE", { status, request }); };
+	await setStatus("APPROVED"); await setStatus("APPROVED"); assert.equal(sent().length, 1, "being let in isn't a new application"); log.msgs.clear();
+	request.form_responses.find((answer: any) => answer.label === NAME_QUESTION).response = "Crook"; await setStatus("SUBMITTED"); await setStatus("SUBMITTED"); await ApplicationUtils.refresh(new Store(guild));
+	assert.equal(sent().length, 2, "once for each player"); assert.ok(sent().some(text => /That account belongs to \*\*Thief/.test(text))); assert.equal(openQuestions().length, 1, "the new name is checked"); assert.deepEqual(saved().map(({ answer }) => answer), ["Crook"]);
+	// Missed while the bot was offline, and then an event without the answers
+	await setStatus("APPROVED"); log.msgs.clear(); request.application_status = "SUBMITTED"; await sendEvent("UPDATE", { status: "SUBMITTED", request: { ...request, form_responses: null } }); assert.equal(sent().length, 0);
+	await ApplicationUtils.refresh(new Store(guild)); assert.equal(sent().length, 1);
+});
+
+test("applications: changes while the list is being read", async () => {
+	const { session } = await logIn("1"); await setUpBlacklist(); await turnOn(session); await playerForm(REVIEWER, "Thief", { target: "add", user: "210" }); log.msgs.clear(); state.gone.add("211");
+	try {
+		let refreshing = ApplicationUtils.refresh(new Store(guild)); await sendEvent("CREATE", { status: "SUBMITTED", request: apply("211", "Thief") }); await refreshing;
+		assert.equal(openQuestions().length, 1, "a new one isn't taken for a withdrawn one"); assert.equal(saved().length, 1);
+		const request: any = apply("210", "x"); await sendEvent("CREATE", { status: "SUBMITTED", request }); const count = log.msgs.size;
+		refreshing = ApplicationUtils.refresh(new Store(guild)); await sendEvent("UPDATE", { status: "APPROVED", request: { ...request, application_status: "APPROVED" } }); await refreshing;
+		assert.equal(log.msgs.size, count, "an old answer from Discord isn't taken for a new application"); assert.equal(saved().find(({ userId }) => userId === "210").status, "APPROVED");
+	}
+	finally { state.gone.delete("211"); }
+});
+
+test("applications: reads hundreds of old ones, and says when the form has changed", async () => {
+	const { session } = await logIn("1"); await setUpBlacklist();
+	// Lots of them were reviewed at the same moment
+	for (let n = 0; n < 350; n++) apply(String(1000 + n), `Player${n}`, { status: "APPROVED", daysAgo: Math.floor(n / 60) });
+	applications.calls = 0; assert.match((await turnOn(session)).message, /350 applications/); assert.ok(applications.calls < 10);
+	log.msgs.clear(); for (const u of ["230", "231"]) await sendEvent("CREATE", { status: "SUBMITTED", request: apply(u, "x", { question: "Character name" }) });
+	assert.equal([...log.msgs.values()].filter(m => /If the form was changed/.test(m.content)).length, 1, "only once");
+
+	// Deleted names aren't read again
+	const { DeleteMyDataCommand } = await import("../src/commands/commands/delete-my-data.command.ts");
+	const inter: any = { user: { id: "1000" }, member: member("1000"), guildId: G, store: new Store(guild), promptConfirmOrCancel: async () => true, respond: async () => null, editReply: async () => null, deleteReply: async () => null };
+	await (DeleteMyDataCommand as any).delete_my_data(inter);
+	await ApplicationUtils.refresh(new Store(guild)); assert.ok(!JSON.stringify(saved().map(({ userId, answer, username }) => ({ userId, answer, username }))).match(/Player0"|applicant1000/));
 });
